@@ -26,6 +26,40 @@ Native Rust UI toolkit. Two crates:
 - Startup latency is a feature: FFmpeg-free here, but the first frame must still never flash
   (hidden-create → first present → uncloak).
 
+## Direction (agreed 2026-11-29)
+
+- **One repo, public layers.** `nui` is a public, independently adoptable UI toolkit — not a private
+  layer of an app framework. Next crate: **`nui-shell`** (also public, optional): winit event loop,
+  native window/context lifecycle, multi-window registry, hidden-create/uncloak reveal, native
+  drag/resize + DWM frame-offset correction, tray, taskbar grouping, single instance (generic
+  activation forwarding, app interprets payload), file-association/registration helpers.
+  Installer packaging stays app-owned config + templates, not a runtime dependency of the shell.
+- **Consumers:** `soundApp_R` (first; path dep `../../../nUI_rust/crates/nui`, CI pins via the
+  `NUI_RUST_REF` repo variable), then **nDeck** (microservice runner — the forcing second consumer)
+  and later a Rust nPM port. Generalize only what two consumers actually require.
+- **Wedge:** Windows-grade desktop apps without a WebView — polished text, dependable GPU/CPU
+  rendering (RDP/no-GPU), correct native window behavior, operational shell integration.
+  Not "another immediate-mode toolkit".
+- **Known gaps for general duty:** no IME, no focus/keyboard navigation beyond the demo, winit event
+  dispatch still lives in the soundapp binary and should become a neutral `nui::input` layer.
+  The `waveform` widget is audio-shaped; generalize or leave to apps.
+- **Traps to avoid:** premature cross-platform abstraction, plugin systems, egui/Slint
+  feature-checklist racing, recreating soundApp policy in the shell.
+
+## Component detail
+
+- **`nui`** — `render.rs` with `kind = 0..5` (0 sharp rect, 1 Swash glyph, 2 Fontdue glyph,
+  3 SDF shadow, 4 AA capsule line, **5 RGBA image quad**), zero-flash reveal (`DWMWA_CLOAK (13)` +
+  theme-colored `GCLP_HBRBACKGROUND` brush and first fill; windows are created **hidden** and only
+  uncloaked after the first presented frame), Swash subpixel shaping, `layout_rotated_ccw45` for
+  atlas-cached `-45°` text, widgets, layout, window manager.
+- **`nui-demo`** → **`nui_demo.exe`** — 6-tab NUI Component Playground (*Controls & Inputs*,
+  *Layout & Cards*, *Vectors & Canvas*, *Typography & Icons*, *Virtual List 10k*, *Menus & Overlays*)
+  in a real app shell: undecorated header (empty middle = live drag zone), menu bar, animated
+  collapsible sidebar, right-click context menu, modal dialog. Plus a secondary `UiState` Inspector
+  window (`W`) and dropzone preview (`D`); resizable via edge/corner hit-testing. Supports
+  `--screenshot <path.png>` for visual verification. **The iteration surface for nui design work.**
+
 ## Origin
 
 Extracted 2026-11-29 from `herrbasan/soundApp_R` with `git subtree split`, so per-crate history
