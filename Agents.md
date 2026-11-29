@@ -64,6 +64,9 @@ Native Rust UI toolkit. Three crates:
   collapsible sidebar, right-click context menu, modal dialog. Plus a secondary `UiState` Inspector
   window (`W`) and dropzone preview (`D`); resizable via edge/corner hit-testing. Supports
   `--screenshot <path.png>` for visual verification. **The iteration surface for nui design work.**
+  A `--screenshot` run is fully cloaked: every window stays hidden and `DWMWA_CLOAK`ed, no
+  reveal/focus call is made, and the capture frames come from the loop tick (a hidden window is
+  never sent `WM_PAINT`), so captures are safe while the machine is in use.
 
 ## Origin
 

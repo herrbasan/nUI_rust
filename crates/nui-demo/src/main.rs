@@ -233,6 +233,9 @@ struct App {
     dark_mode: bool,
     ui_zoom: f32,
     screenshot_path: Option<String>,
+    /// `--screenshot` run: every window stays hidden + cloaked for the whole
+    /// run, so no reveal, mapping or focus call is ever made.
+    cloaked_capture: bool,
     window: Option<std::sync::Arc<Window>>,
     renderer: Option<Renderer>,
     scene: Scene,
@@ -316,6 +319,7 @@ impl App {
             dark_mode, // Dark mode by default (accessibility requirement); --light overrides
             ui_zoom: 1.0,
             screenshot_path: None,
+            cloaked_capture: false,
             window: None,
             renderer: None,
             scene: Scene::new(),
@@ -2306,6 +2310,34 @@ impl App {
         }
     }
 
+    /// True while a `--screenshot` path is still waiting for the frame that
+    /// writes it (primary or `--open-window` target).
+    fn capture_pending(&self) -> bool {
+        self.cloaked_capture
+            && (self.screenshot_path.is_some()
+                || self
+                    .secondary_windows
+                    .windows
+                    .iter()
+                    .any(|w| w.screenshot_once.is_some()))
+    }
+
+    /// Cloaked-capture pump: no window is mapped, so WM_PAINT never arrives and
+    /// the frames the capture needs are rendered from the loop tick instead.
+    fn pump_cloaked_capture(&mut self) {
+        self.render();
+        let keys: Vec<&'static str> = self
+            .secondary_windows
+            .windows
+            .iter()
+            .filter(|w| w.screenshot_once.is_some())
+            .map(|w| w.key)
+            .collect();
+        for key in keys {
+            self.render_secondary_window(key);
+        }
+    }
+
     /// Active theme's window base color — the pre-first-frame class brush and
     /// fill use it, so the surface never shows a mismatched background.
     fn theme_base(&self) -> nui::Color {
@@ -2339,14 +2371,33 @@ impl ApplicationHandler for App {
         }
 
         let (window, mut renderer) = Renderer::new(event_loop, attrs, self.prefer_backend, self.theme_base());
-        renderer.request_reveal();
+        if self.cloaked_capture {
+            // `Renderer::new` starts with a pending reveal; cancelling it is what
+            // keeps the first present from mapping, uncloaking or focusing.
+            renderer.cloak_and_hide();
+            nui::diag::diag("nui-demo: cloaked capture — reveal cancelled");
+        } else {
+            renderer.request_reveal();
+        }
         let sz = window.inner_size();
         self.size = (sz.width, sz.height);
         self.window = Some(window.clone());
         self.renderer = Some(renderer);
 
         if let Some(spec) = self.open_window_spec {
-            self.secondary_windows.show(event_loop, spec, self.prefer_backend);
+            if self.cloaked_capture {
+                // The capture target must not map either: create it hidden,
+                // cancel the renderer's initial pending reveal, and paint it
+                // for the readback only.
+                self.secondary_windows
+                    .ensure_window(event_loop, spec, self.prefer_backend, false);
+                if let Some(w) = self.secondary_windows.find_by_key_mut(spec.key) {
+                    w.renderer.cloak_and_hide();
+                    w.window.request_redraw();
+                }
+            } else {
+                self.secondary_windows.show(event_loop, spec, self.prefer_backend);
+            }
             if let Some(path) = self.screenshot_path.take() {
                 if let Some(w) = self.secondary_windows.find_by_key_mut(spec.key) {
                     w.screenshot_once = Some(path);
@@ -2639,7 +2690,7 @@ impl ApplicationHandler for App {
         // A widget transition (menu slide, sidebar collapse, dialog pop, button flash)
         // is animation too: keep the frame loop alive until every one has settled.
         let ui_anim = self.ui_state.is_animating() || self.secondary_windows.any_animating();
-        let animating = self.animate || ui_anim;
+        let animating = self.animate || ui_anim || self.capture_pending();
 
         // Idle means 0% CPU: reset the FPS counter so the header badge reads IDLE.
         if !animating {
@@ -2654,10 +2705,16 @@ impl ApplicationHandler for App {
             if self.animate {
                 self.t += self.frame_ms as f32 / 1000.0;
             }
-            if let Some(w) = &self.window {
-                w.request_redraw();
+            if self.cloaked_capture {
+                // A hidden window is never asked to paint, so the screenshot is
+                // driven from here; `request_redraw` would produce nothing.
+                self.pump_cloaked_capture();
+            } else {
+                if let Some(w) = &self.window {
+                    w.request_redraw();
+                }
+                self.secondary_windows.request_redraw_all();
             }
-            self.secondary_windows.request_redraw_all();
         }
 
         let mut next: Option<Instant> = if animating {
@@ -2751,6 +2808,7 @@ fn main() {
     app.nopaint = nopaint;
     app.extra_ops = extra_ops;
     app.screenshot_path = screenshot;
+    app.cloaked_capture = app.screenshot_path.is_some();
     app.active_tab = initial_tab.min(5);
     app.active_nav_key = format!("tab:{}", app.active_tab);
     app.open_window_spec = open_window.as_deref().and_then(window_spec_by_key);
