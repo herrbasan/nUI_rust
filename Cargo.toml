@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/nui",
+    "crates/nui-shell",
     "crates/nui-demo",
 ]
 

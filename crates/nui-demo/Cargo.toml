@@ -10,4 +10,5 @@ path = "src/main.rs"
 
 [dependencies]
 nui = { path = "../nui" }
+nui-shell = { path = "../nui-shell" }
 winit.workspace = true

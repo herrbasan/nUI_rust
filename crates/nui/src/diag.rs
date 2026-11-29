@@ -26,7 +26,7 @@ pub fn diag_enabled() -> bool {
         .is_some()
 }
 
-pub(crate) fn diag(msg: &str) {
+pub fn diag(msg: &str) {
     let sink = *SINK.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(f) = sink {
         f(msg);

@@ -883,6 +883,16 @@ name = "nui-demo"
 version = "0.1.0"
 dependencies = [
  "nui",
+ "nui-shell",
+ "winit",
+]
+
+[[package]]
+name = "nui-shell"
+version = "0.1.0"
+dependencies = [
+ "nui",
+ "raw-window-handle",
  "winit",
 ]
 

@@ -1,0 +1,11 @@
+[package]
+name = "nui-shell"
+version = "0.1.0"
+edition = "2021"
+description = "nui-shell - native application runtime for nui: window management, tray, taskbar, single instance."
+publish = false
+
+[dependencies]
+nui = { path = "../nui" }
+winit.workspace = true
+raw-window-handle.workspace = true

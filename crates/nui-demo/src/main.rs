@@ -17,11 +17,12 @@ use winit::window::{Window, WindowId};
 use nui::{
     BackendKind, BadgeVariant, ButtonVariant, Color, FontEngine, FontFace, KeyCmd,
     Length, LinkListEntry, MenuBarEntry, MenuItem, Rect, Renderer, Scene, TextSystem, Theme, Ui,
-    UiState, WindowManager, WindowSpec, ICON_ADD, ICON_CHECK, ICON_CHEVRON_DOWN, ICON_CHEVRON_UP,
+    UiState, ICON_ADD, ICON_CHECK, ICON_CHEVRON_DOWN, ICON_CHEVRON_UP,
     ICON_CLOSE, ICON_DARK_MODE, ICON_EQ, ICON_INFO, ICON_LIGHT_MODE, ICON_LOCK, ICON_LOOP,
     ICON_MENU, ICON_MORE_VERT, ICON_NEXT, ICON_PAUSE, ICON_PLAY, ICON_PREV, ICON_RESTART,
     ICON_SEARCH, ICON_SETTINGS, ICON_SHUFFLE, ICON_TUNE, ICON_VOLUME,
 };
+use nui_shell::{WindowManager, WindowSpec};
 
 /// Secondary window spec — the live `UiState` inspector.
 static INSPECTOR_SPEC: WindowSpec = WindowSpec {
@@ -2088,7 +2089,7 @@ impl App {
             WindowEvent::CursorMoved { position, .. } => {
                 if let Some(w) = self.secondary_windows.find_by_key_mut(key) {
                     w.ui_state.cursor = (position.x as f32, position.y as f32);
-                    nui::update_resize_cursor(&w.window, w.ui_state.cursor, w.size);
+                    nui_shell::update_resize_cursor(&w.window, w.ui_state.cursor, w.size);
                     w.window.request_redraw();
                 }
             }
@@ -2109,7 +2110,7 @@ impl App {
                     if let Some(w) = self.secondary_windows.find_by_key_mut(key) {
                         match state {
                             ElementState::Pressed => {
-                                if nui::try_start_window_resize(
+                                if nui_shell::try_start_window_resize(
                                     &w.window,
                                     w.ui_state.cursor,
                                     w.size,
@@ -2122,7 +2123,7 @@ impl App {
                                     && w.ui_state.cursor.0 < w.size.0 as f32 - rem * 3.0
                                 {
                                     let win = w.window.clone();
-                                    nui::drag_window_live(&win);
+                                    nui_shell::drag_window_live(&win);
                                 } else {
                                     w.ui_state.on_mouse_press();
                                     w.window.request_redraw();
@@ -2402,7 +2403,7 @@ impl ApplicationHandler for App {
             WindowEvent::CursorMoved { position, .. } => {
                 self.ui_state.cursor = (position.x as f32, position.y as f32);
                 if let Some(w) = &self.window {
-                    nui::update_resize_cursor(w, self.ui_state.cursor, self.size);
+                    nui_shell::update_resize_cursor(w, self.ui_state.cursor, self.size);
                 }
                 // While the animation timer runs, `about_to_wait` already redraws;
                 // only force a redraw for immediate drag feedback or when idle.
@@ -2434,7 +2435,7 @@ impl ApplicationHandler for App {
                     ElementState::Pressed => {
                         // Edge/corner resize wins over every in-window interaction.
                         if let Some(w) = self.window.clone() {
-                            if nui::try_start_window_resize(&w, self.ui_state.cursor, self.size) {
+                            if nui_shell::try_start_window_resize(&w, self.ui_state.cursor, self.size) {
                                 return;
                             }
                         }
@@ -2452,7 +2453,7 @@ impl ApplicationHandler for App {
                             && self.ui_state.cursor.0 < self.size.0 as f32 - rem * 10.0
                         {
                             if let Some(w) = &self.window {
-                                nui::drag_window_live(w);
+                                nui_shell::drag_window_live(w);
                             }
                         } else {
                             self.ui_state.on_mouse_press();

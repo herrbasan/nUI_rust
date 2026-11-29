@@ -4343,6 +4343,64 @@ fn next_char_boundary(s: &str, idx: usize) -> usize {
     s.len()
 }
 
+impl<'a> Ui<'a> {
+    /// Reusable secondary-window header: a `3.0rem` bar (`theme.shade2` fill +
+    /// `1px` `theme.border2` bottom rule) with a left icon + title, an optional
+    /// primary badge, and a right-side ghost close button (widget ID `990`).
+    /// Returns `(header_height, close_clicked)`.
+    pub fn secondary_window_header(
+        &mut self,
+        pw: f32,
+        title: &str,
+        icon: &str,
+        badge_text: &str,
+    ) -> (f32, bool) {
+        let t = self.theme;
+        let hdr_h = (t.rem * 3.0).round();
+        self.scene.rect(0.0, 0.0, pw, hdr_h, t.shade2);
+        self.scene.rect(0.0, hdr_h - 1.0, pw, 1.0, t.border2);
+
+        let icon_sz = (t.rem * 1.25).round();
+        self.scene.icon_centered(
+            self.text_sys,
+            icon,
+            t.rem * 0.85 + icon_sz * 0.5,
+            hdr_h * 0.5,
+            icon_sz,
+            t.text_dim,
+        );
+        let title_fs = t.font_base();
+        let title_w = self.scene.text(
+            self.text_sys,
+            FontFace::Regular,
+            self.font_engine,
+            title,
+            (t.rem * 2.35).round(),
+            (hdr_h * 0.5 + title_fs * 0.34).round(),
+            title_fs,
+            t.text,
+        );
+
+        let badge_y = (hdr_h - (t.rem * 1.48).round()) * 0.5;
+        let bx = t.rem * 2.35 + title_w + t.rem * 0.85;
+        if !badge_text.is_empty() {
+            let _ = self.badge(bx, badge_y, badge_text, BadgeVariant::Primary, None);
+        }
+
+        let btn_h = (t.rem * 1.75).round();
+        let btn_y = (hdr_h - btn_h) * 0.5;
+        let close_w = (t.rem * 2.1).round();
+        let close_clicked = self.button(
+            990,
+            Rect::new(pw - t.rem * 0.6 - close_w, btn_y, close_w, btn_h),
+            "",
+            ICON_CLOSE,
+            ButtonVariant::Ghost,
+        );
+        (hdr_h, close_clicked)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

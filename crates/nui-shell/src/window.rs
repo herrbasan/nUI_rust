@@ -9,10 +9,9 @@ use winit::dpi::LogicalSize;
 use winit::event_loop::ActiveEventLoop;
 use winit::window::{ResizeDirection, Window, WindowAttributes, WindowId};
 
-use crate::render::{BackendKind, Renderer};
-use crate::text::FontFace;
-use crate::widgets::{BadgeVariant, ButtonVariant, Rect, Ui, UiState, ICON_CLOSE};
-use crate::Scene;
+use nui::render::{BackendKind, Renderer};
+use nui::widgets::UiState;
+use nui::Scene;
 
 #[cfg(target_os = "windows")]
 mod live_drag {
@@ -370,7 +369,7 @@ mod taskbar_group {
             unsafe {
                 if IsWindow(hwnd) != 0 && IsIconic(hwnd) != 0 {
                     ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-                    crate::diag::diag(&format!(
+                    nui::diag::diag(&format!(
                         "nui taskbar-group RESTORE hwnd=0x{hwnd:x} (was iconic) -> mapped={}",
                         IsWindowVisible(hwnd) != 0
                     ));
@@ -520,7 +519,7 @@ pub fn focus_window_now(window: &Window) {
                     if GetForegroundWindow() != hwnd {
                         SetForegroundWindow(hwnd);
                     }
-                    crate::diag::diag(&format!(
+                    nui::diag::diag(&format!(
                         "nui focus_now hwnd=0x{hwnd:x} mapped={vis_before}->{} fg=0x{fg_before:x}->0x{:x} granted={}",
                         IsWindowVisible(hwnd) != 0,
                         GetForegroundWindow(),
@@ -736,7 +735,7 @@ pub struct WindowManager {
     pub windows: Vec<ManagedWindow>,
     /// Theme window base color handed to every renderer: the class brush and
     /// first fill use it, so the pre-first-frame background matches the theme.
-    base: crate::widgets::Color,
+    base: nui::widgets::Color,
     icon_resource: Option<u16>,
 }
 
@@ -838,7 +837,7 @@ pub fn set_window_icon_from_executable(window: &Window, resource_id: u16) {
 pub fn set_window_icon_from_executable(_window: &Window, _resource_id: u16) {}
 
 impl WindowManager {
-    pub fn new(base: crate::widgets::Color) -> Self {
+    pub fn new(base: nui::widgets::Color) -> Self {
         Self {
             windows: Vec::new(),
             base,
@@ -900,7 +899,7 @@ impl WindowManager {
         let (window, mut renderer) = Renderer::new(event_loop, attrs, prefer, self.base);
         renderer.set_label(spec.key);
         let sz = window.inner_size();
-        crate::diag::diag(&format!(
+        nui::diag::diag(&format!(
             "nui[{}] CREATE backend={:?} requested_visible={visible} size={}x{} pending_reveal={}",
             spec.key,
             renderer.active,
@@ -937,7 +936,7 @@ impl WindowManager {
         let existed = self.windows.iter().any(|w| w.key == spec.key);
         let idx = self.ensure_window(event_loop, spec, prefer, true);
         let w = &mut self.windows[idx];
-        crate::diag::diag(&format!(
+        nui::diag::diag(&format!(
             "nui[{}] SHOW existed={existed} logical_was={} os_visible={} cloaked={} frames={}",
             spec.key,
             w.visible,
@@ -1071,63 +1070,5 @@ impl WindowManager {
         self.windows
             .iter()
             .any(|w| w.visible && w.ui_state.is_animating())
-    }
-}
-
-impl<'a> Ui<'a> {
-    /// Reusable secondary-window header: a `3.0rem` bar (`theme.shade2` fill +
-    /// `1px` `theme.border2` bottom rule) with a left icon + title, an optional
-    /// primary badge, and a right-side ghost close button (widget ID `990`).
-    /// Returns `(header_height, close_clicked)`.
-    pub fn secondary_window_header(
-        &mut self,
-        pw: f32,
-        title: &str,
-        icon: &str,
-        badge_text: &str,
-    ) -> (f32, bool) {
-        let t = self.theme;
-        let hdr_h = (t.rem * 3.0).round();
-        self.scene.rect(0.0, 0.0, pw, hdr_h, t.shade2);
-        self.scene.rect(0.0, hdr_h - 1.0, pw, 1.0, t.border2);
-
-        let icon_sz = (t.rem * 1.25).round();
-        self.scene.icon_centered(
-            self.text_sys,
-            icon,
-            t.rem * 0.85 + icon_sz * 0.5,
-            hdr_h * 0.5,
-            icon_sz,
-            t.text_dim,
-        );
-        let title_fs = t.font_base();
-        let title_w = self.scene.text(
-            self.text_sys,
-            FontFace::Regular,
-            self.font_engine,
-            title,
-            (t.rem * 2.35).round(),
-            (hdr_h * 0.5 + title_fs * 0.34).round(),
-            title_fs,
-            t.text,
-        );
-
-        let badge_y = (hdr_h - (t.rem * 1.48).round()) * 0.5;
-        let bx = t.rem * 2.35 + title_w + t.rem * 0.85;
-        if !badge_text.is_empty() {
-            let _ = self.badge(bx, badge_y, badge_text, BadgeVariant::Primary, None);
-        }
-
-        let btn_h = (t.rem * 1.75).round();
-        let btn_y = (hdr_h - btn_h) * 0.5;
-        let close_w = (t.rem * 2.1).round();
-        let close_clicked = self.button(
-            990,
-            Rect::new(pw - t.rem * 0.6 - close_w, btn_y, close_w, btn_h),
-            "",
-            ICON_CLOSE,
-            ButtonVariant::Ghost,
-        );
-        (hdr_h, close_clicked)
     }
 }
