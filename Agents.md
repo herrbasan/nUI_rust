@@ -29,6 +29,16 @@ Native Rust UI toolkit. Three crates:
   inside `about_to_wait` — never call it unconditionally.
 - Startup latency is a feature: FFmpeg-free here, but the first frame must still never flash
   (hidden-create → first present → uncloak).
+- **Frameless windows ride winit's undecorated path — never style surgery.** Keep the native
+  style bits (`WS_CAPTION | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU`);
+  winit suppresses the frame visually via its `WM_NCCALCSIZE` client-area override (the same
+  stack Tauri/tao ship). History (2026-10 → removed 2026-11-30, found via n000b): manually
+  stripping the bits caused (a) a taskbar-restore bounce (swallowing `WM_NCACTIVATE` in an NC
+  guard starved winit of every `Focused` event, so the shell's restore+activate failed into an
+  instant re-minimize), (b) degraded snap/alt-tab/unmaximize. The original motivation for the
+  strip — a surface-placement offset on Intel HD 520 + Parsec @144 DPI (content at frame
+  origin, dy=+45 dx=+11) — was measured on winit of that date; if it ever reappears, compensate
+  in the render surface (frame-origin offset), NOT in style bits.
 
 ## Direction (agreed 2026-11-29)
 

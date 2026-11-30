@@ -716,8 +716,6 @@ impl Renderer {
                 {
                     Self::set_win32_background(&win, base);
                     Self::set_win32_cloak(&win, true);
-                    Self::strip_frame_styles(&win);
-                    Self::install_nc_guard(&win);
                 }
                 return (
                     win.clone(),
@@ -741,8 +739,6 @@ impl Renderer {
         {
             Self::set_win32_background(&win, base);
             Self::set_win32_cloak(&win, true);
-            Self::strip_frame_styles(&win);
-            Self::install_nc_guard(&win);
         }
         let cpu = Self::init_cpu(&win);
         (
@@ -885,148 +881,6 @@ impl Renderer {
         -1
     }
 
-    /// Stop Windows from painting a non-client frame on this window.
-    ///
-    /// With the frame bits stripped the window has no caption to draw, but
-    /// `WM_NCACTIVATE` still reaches `DefWindowProc`, which paints an inactive
-    /// caption strip over the top of the client area on deactivation — measured
-    /// on ALPHATAP as a light-grey title bar appearing across the header band.
-    /// Answering `WM_NCACTIVATE` and `WM_NCPAINT` ourselves suppresses that,
-    /// since the client area already covers the whole window. Every other
-    /// message goes to winit's proc unchanged.
-    #[cfg(target_os = "windows")]
-    fn install_nc_guard(win: &Window) {
-        use raw_window_handle::RawWindowHandle;
-        use std::collections::HashMap;
-        use std::sync::{Mutex, OnceLock};
-        #[link(name = "user32")]
-        extern "system" {
-            fn SetWindowLongPtrW(hwnd: isize, index: i32, value: isize) -> isize;
-            fn CallWindowProcW(prev: isize, hwnd: isize, msg: u32, wp: usize, lp: isize) -> isize;
-        }
-        const GWLP_WNDPROC: i32 = -4;
-        const WM_NCPAINT: u32 = 0x0085;
-        const WM_NCACTIVATE: u32 = 0x0086;
-        const WM_NCUAHDRAWCAPTION: u32 = 0x00AE;
-        const WM_NCUAHDRAWFRAME: u32 = 0x00AF;
-
-        static ORIG: OnceLock<Mutex<HashMap<isize, isize>>> = OnceLock::new();
-
-        unsafe extern "system" fn guard(hwnd: isize, msg: u32, wp: usize, lp: isize) -> isize {
-            match msg {
-                WM_NCACTIVATE => return 1,
-                WM_NCPAINT | WM_NCUAHDRAWCAPTION | WM_NCUAHDRAWFRAME => return 0,
-                _ => {}
-            }
-            let orig = ORIG
-                .get()
-                .and_then(|m| m.lock().ok().map(|g| g.get(&hwnd).copied()))
-                .flatten()
-                .unwrap_or(0);
-            if orig == 0 {
-                0
-            } else {
-                CallWindowProcW(orig, hwnd, msg, wp, lp)
-            }
-        }
-
-        if let Ok(wh) = win.window_handle() {
-            if let RawWindowHandle::Win32(h) = wh.as_raw() {
-                unsafe {
-                    let hwnd = h.hwnd.get() as isize;
-                    let map = ORIG.get_or_init(|| Mutex::new(HashMap::new()));
-                    let mut installed = map.lock().expect("nc guard map");
-                    if installed.contains_key(&hwnd) {
-                        return;
-                    }
-                    let prev =
-                        SetWindowLongPtrW(hwnd, GWLP_WNDPROC, guard as *const () as isize);
-                    if prev != 0 {
-                        installed.insert(hwnd, prev);
-                    }
-                }
-            }
-        }
-    }
-
-    /// Remove the frame style bits winit keeps on undecorated windows.
-    ///
-    /// winit's `to_window_styles()` unconditionally adds
-    /// `WS_CAPTION | WS_BORDER | WS_SYSMENU` (+ `WS_SIZEBOX`, `WS_MINIMIZEBOX`,
-    /// `WS_MAXIMIZEBOX`) and hides the frame only through its `WM_NCCALCSIZE`
-    /// client-area override. Some driver stacks place the window's surface at
-    /// the frame origin those bits imply — `AdjustWindowRectExForDpi` — while
-    /// the client area claims the whole window, so the content lands (border,
-    /// caption) low and right with the bottom/right clipped. Measured on Intel
-    /// HD 520 20.19.15.4454 + Parsec virtual display at 144 DPI: dy=+45 dx=+11,
-    /// exactly the frame origin for this style, byte-identical to the
-    /// framebuffer once shifted, and exactly (0,0) after the bits are gone.
-    /// DWM's own frame knobs (`DWMWA_NCRENDERING_POLICY=DWMNCRP_DISABLED`,
-    /// `DwmExtendFrameIntoClientArea(-1)`) do not affect it — the placement
-    /// comes from the style, not from frame rendering.
-    ///
-    /// `WS_MINIMIZEBOX`/`WS_MAXIMIZEBOX` deliberately survive the strip: they
-    /// carry no frame geometry (only CAPTION/THICKFRAME/SYSMENU feed
-    /// `AdjustWindowRectExForDpi`), but `WS_MINIMIZEBOX` is what makes a
-    /// taskbar click RESTORE a minimized window instead of merely activating
-    /// it — the classic frameless trap (tao/GLFW keep the bits for the same
-    /// reason). Stripping them here once broke un-minimize (found via n000b).
-    ///
-    /// winit re-applies the bits on every window-flag change (notably
-    /// `set_visible`), so this runs again after the window is shown.
-    #[cfg(target_os = "windows")]
-    fn strip_frame_styles(win: &Window) {
-        use raw_window_handle::RawWindowHandle;
-        #[link(name = "user32")]
-        extern "system" {
-            fn GetWindowLongPtrW(hwnd: isize, index: i32) -> isize;
-            fn SetWindowLongPtrW(hwnd: isize, index: i32, value: isize) -> isize;
-            fn SetWindowPos(
-                hwnd: isize,
-                after: isize,
-                x: i32,
-                y: i32,
-                cx: i32,
-                cy: i32,
-                flags: u32,
-            ) -> i32;
-        }
-        const GWL_STYLE: i32 = -16;
-        const WS_CAPTION: isize = 0x00C0_0000;
-        const WS_THICKFRAME: isize = 0x0004_0000;
-        const WS_SYSMENU: isize = 0x0008_0000;
-        const FRAME_BITS: isize = WS_CAPTION | WS_THICKFRAME | WS_SYSMENU;
-        const SWP_FRAMECHANGED: u32 = 0x0020;
-        const SWP_NOSIZE: u32 = 0x0001;
-        const SWP_NOMOVE: u32 = 0x0002;
-        const SWP_NOZORDER: u32 = 0x0004;
-        const SWP_NOACTIVATE: u32 = 0x0010;
-        if let Ok(wh) = win.window_handle() {
-            if let RawWindowHandle::Win32(h) = wh.as_raw() {
-                unsafe {
-                    let hwnd = h.hwnd.get() as isize;
-                    let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
-                    if style & FRAME_BITS != 0 {
-                        SetWindowLongPtrW(hwnd, GWL_STYLE, style & !FRAME_BITS);
-                        SetWindowPos(
-                            hwnd,
-                            0,
-                            0,
-                            0,
-                            0,
-                            0,
-                            SWP_FRAMECHANGED
-                                | SWP_NOZORDER
-                                | SWP_NOACTIVATE
-                                | SWP_NOMOVE
-                                | SWP_NOSIZE,
-                        );
-                    }
-                }
-            }
-        }
-    }
-
     /// Request that the window be revealed and focused once the next frame is presented.
     pub fn request_reveal(&mut self) {
         crate::diag::diag(&format!(
@@ -1057,17 +911,6 @@ impl Renderer {
             let (cloaked, hr) = self.cloak_state();
             crate::diag::diag(&format!(
                 "nui[{}]   set_visible(true) -> cloak={cloaked} (hr=0x{:08x}) os_visible={}",
-                self.label,
-                hr as u32,
-                self.os_visible()
-            ));
-            // `set_visible` restores winit's frame bits. Strip them while the
-            // window is still cloaked: doing this during reveal makes
-            // `SWP_FRAMECHANGED` block for over a second on some drivers.
-            Self::strip_frame_styles(&self.window);
-            let (cloaked, hr) = self.cloak_state();
-            crate::diag::diag(&format!(
-                "nui[{}]   strip_frame_styles -> cloak={cloaked} (hr=0x{:08x}) os_visible={}",
                 self.label,
                 hr as u32,
                 self.os_visible()
@@ -1140,9 +983,6 @@ impl Renderer {
             self.window.set_visible(true);
             #[cfg(target_os = "windows")]
             {
-                // `set_visible` re-applies winit's window flags, which restores the
-                // frame bits; strip them again before the window is uncloaked.
-                Self::strip_frame_styles(&self.window);
                 Self::set_win32_cloak(&self.window, false);
             }
             #[cfg(target_os = "windows")]
