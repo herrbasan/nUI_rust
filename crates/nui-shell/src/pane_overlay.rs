@@ -41,9 +41,7 @@ const BAND_CORNER_FACTOR: f32 = 2.0;
 extern "system" {
     fn GetWindowLongPtrW(hwnd: isize, index: i32) -> isize;
     fn SetWindowLongPtrW(hwnd: isize, index: i32, value: isize) -> isize;
-    fn FillRect(hdc: isize, rect: *const [i32; 4], brush: isize) -> i32;
-    fn RegisterClassW(wndclass: *const WNDCLASSW) -> u16;
-    fn CreateWindowExW(
+    fn RegisterClassW(wndclass: *const WNDCLASSW) -> u16;    fn CreateWindowExW(
         ex_style: u32,
         class: *const u16,
         title: *const u16,
@@ -81,11 +79,6 @@ extern "system" {
     fn ValidateRect(hwnd: isize, rect: *const [i32; 4]) -> i32;
 }
 
-#[link(name = "gdi32")]
-extern "system" {
-    fn CreateSolidBrush(color: isize) -> isize;
-}
-
 type WndProc = unsafe extern "system" fn(isize, u32, usize, isize) -> isize;
 
 #[repr(C)]
@@ -120,22 +113,6 @@ const WS_VISIBLE: u32 = 0x1000_0000;
 const WS_EX_LAYERED: u32 = 0x0008_0000;
 const LWA_ALPHA: u32 = 0x2;
 const GWL_EXSTYLE: i32 = -20;
-const GWLP_USERDATA: i32 = -21;
-
-/// Pack an RGBA color into GWLP_USERDATA (0 alpha → treat as opaque).
-fn band_color_to_user(c: (u8, u8, u8, u8)) -> isize {
-    let a = if c.3 == 0 { 255 } else { c.3 };
-    ((a as isize) << 24) | ((c.2 as isize) << 16) | ((c.1 as isize) << 8) | (c.0 as isize)
-}
-
-fn user_to_color(v: isize) -> (u8, u8, u8, u8) {
-    (
-        (v & 0xFF) as u8,
-        ((v >> 8) & 0xFF) as u8,
-        ((v >> 16) & 0xFF) as u8,
-        ((v >> 24) & 0xFF) as u8,
-    )
-}
 const RGN_DIFF: i32 = 4;
 const SWP_NOACTIVATE: u32 = 0x0010;
 
@@ -200,24 +177,12 @@ unsafe extern "system" fn overlay_proc(hwnd: isize, msg: u32, wp: usize, lp: isi
             }
             0
         }
-        // Invisible for transparent modes; for the plain-painted fallback the
-        // band carries the pane color so it reads as part of the page.
-        WM_ERASEBKGND => {
-            let user = GetWindowLongPtrW(hwnd, GWLP_USERDATA);
-            if user != 0 {
-                let mut rect = [0i32; 4];
-                if GetClientRect(hwnd, &mut rect) != 0 {
-                    let c = user_to_color(user);
-                    let brush = CreateSolidBrush(
-                        ((c.2 as isize) << 16) | ((c.1 as isize) << 8) | (c.0 as isize),
-                    );
-                    let hdc = wp as isize;
-                    FillRect(hdc, &rect, brush);
-                    DeleteObject(brush);
-                }
-            }
-            1
-        }
+        // Invisible for all modes: the overlay must NEVER paint. Its surface
+        // composes nothing visible over the pane/chrome (null brush, no
+        // erase, no paint — measured invisible in the field). Painting it
+        // (band_color fill) was tried and produced dark seams across the
+        // header and status strips — reverted.
+        WM_ERASEBKGND => 1,
         WM_PAINT => {
             ValidateRect(hwnd, std::ptr::null());
             0
@@ -235,9 +200,7 @@ pub struct PaneEdgeOverlay {
 
 impl PaneEdgeOverlay {
     /// Create the overlay above all other children of `window`.
-    /// `band_color` is the pane's own background — only used when no visual
-    /// transparency is available on this machine.
-    pub fn install(window: &Window, band_color: (u8, u8, u8, u8)) -> Option<Self> {
+    pub fn install(window: &Window) -> Option<Self> {
         let parent = match window.window_handle() {
             Ok(wh) => match wh.as_raw() {
                 RawWindowHandle::Win32(h) => h.hwnd.get() as isize,
@@ -268,14 +231,10 @@ impl PaneEdgeOverlay {
                     );
                 }
             });
-            // Transparency strategy (measured on this machine):
-            // - Plain creation, then WS_EX_LAYERED added POST-creation via
-            //   GWL_EXSTYLE: layered-at-creation rejects child windows here
-            //   (err=0); the style mutation goes through a different win32k
-            //   path. Invisible (alpha 1/255) yet hit-tested. Preferred.
-            // - Plain only: band pixels painted in erase with band_color.
-            //   (NOREDIRECTIONBITMAP composes black — measured — so it is
-            //   never used.)
+            // The overlay never paints (null brush, erase=1, paint=validate):
+            // its strips are invisible over whatever is beneath. The
+            // layered-alpha attempt is kept as a first-choice transparency
+            // upgrade; when it fails, plain still composes nothing.
             SetLastError(0);
             let hwnd = CreateWindowExW(
                 0,
@@ -304,17 +263,9 @@ impl PaneEdgeOverlay {
             {
                 "layered-post"
             } else {
-                eprintln!(
-                    "[pane-overlay] post-creation layered FAILED err={}; band will be painted {}",
-                    GetLastError(),
-                    "with the pane color"
-                );
-                "plain-painted"
+                "plain"
             };
             eprintln!("[pane-overlay] created hwnd={hwnd} parent={parent} mode={mode}");
-            // The erase path needs the fill color (plain-painted mode):
-            // park it in GWLP_USERDATA.
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, band_color_to_user(band_color));
             Some(Self { hwnd })
         }
     }
