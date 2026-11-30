@@ -965,6 +965,13 @@ impl Renderer {
     /// `DwmExtendFrameIntoClientArea(-1)`) do not affect it — the placement
     /// comes from the style, not from frame rendering.
     ///
+    /// `WS_MINIMIZEBOX`/`WS_MAXIMIZEBOX` deliberately survive the strip: they
+    /// carry no frame geometry (only CAPTION/THICKFRAME/SYSMENU feed
+    /// `AdjustWindowRectExForDpi`), but `WS_MINIMIZEBOX` is what makes a
+    /// taskbar click RESTORE a minimized window instead of merely activating
+    /// it — the classic frameless trap (tao/GLFW keep the bits for the same
+    /// reason). Stripping them here once broke un-minimize (found via n000b).
+    ///
     /// winit re-applies the bits on every window-flag change (notably
     /// `set_visible`), so this runs again after the window is shown.
     #[cfg(target_os = "windows")]
@@ -988,10 +995,7 @@ impl Renderer {
         const WS_CAPTION: isize = 0x00C0_0000;
         const WS_THICKFRAME: isize = 0x0004_0000;
         const WS_SYSMENU: isize = 0x0008_0000;
-        const WS_MINIMIZEBOX: isize = 0x0002_0000;
-        const WS_MAXIMIZEBOX: isize = 0x0001_0000;
-        const FRAME_BITS: isize =
-            WS_CAPTION | WS_THICKFRAME | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX;
+        const FRAME_BITS: isize = WS_CAPTION | WS_THICKFRAME | WS_SYSMENU;
         const SWP_FRAMECHANGED: u32 = 0x0020;
         const SWP_NOSIZE: u32 = 0x0001;
         const SWP_NOMOVE: u32 = 0x0002;
