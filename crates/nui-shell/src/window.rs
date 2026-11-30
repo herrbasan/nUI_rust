@@ -393,7 +393,7 @@ mod taskbar_group {
             }
         }
         let prev = unsafe {
-            SetWindowLongPtrW(hwnd, GWLP_WNDPROC, proc as usize as isize)
+            SetWindowLongPtrW(hwnd, GWLP_WNDPROC, proc as *const () as usize as isize)
         };
         if prev == 0 {
             eprintln!("[nui] taskbar group: could not subclass window {hwnd}");
