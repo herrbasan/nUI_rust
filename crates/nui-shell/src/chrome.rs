@@ -35,6 +35,11 @@ pub struct ChromeSpec {
     /// resize bands read as part of the pane — e.g. a webview's page bg —
     /// instead of as chrome margins. Default: chrome page background.
     pub band_color: Option<(u8, u8, u8, u8)>,
+    /// Content covers the resize band (full bleed to the window edges on
+    /// left/right). Only correct when the pane cooperates with edge resizing —
+    /// e.g. a WebView2 child with `install_pane_edge_resize` applied. Default:
+    /// false (the band stays chrome-owned and the pane is inset).
+    pub full_bleed_pane: bool,
 }
 
 impl Default for ChromeSpec {
@@ -48,6 +53,7 @@ impl Default for ChromeSpec {
             sidebar: true,
             status: true,
             band_color: None,
+            full_bleed_pane: false,
         }
     }
 }
@@ -164,13 +170,14 @@ impl Chrome {
         }
     }
 
-    fn content_rect(l: &Layout, pw: f32, ph: f32) -> (f32, f32, f32, f32) {
+    fn content_rect(l: &Layout, pw: f32, ph: f32, full_bleed: bool) -> (f32, f32, f32, f32) {
         // The resize band stays chrome-owned on every window edge: a pane
         // (especially a WebView2 child HWND) covering the band would swallow
-        // the mouse there and the edge could never be grabbed. Left insets to
-        // max(sidebar, band) so the band survives a closed sidebar; right and
-        // bottom bands overlap the status strip, which is chrome anyway.
-        let band = crate::native_resize_band_px();
+        // the mouse there and the edge could never be grabbed — unless the
+        // pane cooperates (`install_pane_edge_resize`), then `full_bleed` lets
+        // it reach the window edges. Bottom overlaps the status strip, which
+        // is chrome anyway.
+        let band = if full_bleed { 0.0 } else { crate::native_resize_band_px() };
         let x = l.sidebar_w.max(band);
         let y = l.header_h;
         let w = (pw - x - band).max(0.0);
@@ -301,7 +308,7 @@ impl Chrome {
         }
 
         ChromeFrame {
-            content: Self::content_rect(&l, pw, ph),
+            content: Self::content_rect(&l, pw, ph, self.spec.full_bleed_pane),
             close_clicked,
             minimize_clicked,
             maximize_clicked,
@@ -314,7 +321,7 @@ impl Chrome {
     pub fn content_rect_px(&self, win_w: u32, win_h: u32, scale: f32) -> (f32, f32, f32, f32) {
         let rem = (16.0 * scale).round();
         let l = self.layout(win_w as f32, win_h as f32, rem);
-        Self::content_rect(&l, win_w as f32, win_h as f32)
+        Self::content_rect(&l, win_w as f32, win_h as f32, self.spec.full_bleed_pane)
     }
 
     /// True when a press at `cursor` lands on a chrome control (menu/caption
