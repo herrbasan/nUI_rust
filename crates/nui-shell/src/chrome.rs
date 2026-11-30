@@ -30,6 +30,11 @@ pub struct ChromeSpec {
     pub sidebar: bool,
     /// Status strip (2rem) below the content region.
     pub status: bool,
+    /// Fill for the content region + resize bands (the area between header
+    /// and status strip). Set it to the pane's own background color so the
+    /// resize bands read as part of the pane — e.g. a webview's page bg —
+    /// instead of as chrome margins. Default: chrome page background.
+    pub band_color: Option<(u8, u8, u8, u8)>,
 }
 
 impl Default for ChromeSpec {
@@ -42,6 +47,7 @@ impl Default for ChromeSpec {
             close: true,
             sidebar: true,
             status: true,
+            band_color: None,
         }
     }
 }
@@ -248,6 +254,13 @@ impl Chrome {
                     close_clicked = true;
                 }
             }
+        }
+
+        // Content region + bands fill: the pane's own background, so the
+        // resize bands read as part of the pane rather than as margins.
+        if let Some(c) = self.spec.band_color {
+            let fill_h = (ph - l.header_h - l.status_h).max(0.0);
+            ui.scene.rect(0.0, l.header_h, pw, fill_h, c);
         }
 
         if l.sidebar_w > 0.0 {
