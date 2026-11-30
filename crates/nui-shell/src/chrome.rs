@@ -154,7 +154,7 @@ impl Chrome {
             }
 
             if let Some(title) = &self.spec.title {
-                let fs = theme.font_medium();
+                let fs = theme.font_small();
                 let x = if self.spec.menu { rem * 3.1 } else { rem * 0.8 };
                 let _ = ui.scene.text(
                     ui.text_sys,
