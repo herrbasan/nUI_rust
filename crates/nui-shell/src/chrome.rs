@@ -22,7 +22,9 @@ pub struct ChromeSpec {
     pub menu: bool,
     /// Header title text (app-supplied).
     pub title: Option<String>,
-    /// Header-right close button.
+    /// Caption buttons (Windows convention order: minimize, maximize, close).
+    pub minimize: bool,
+    pub maximize: bool,
     pub close: bool,
     /// Collapsible sidebar rail (12rem) left of the content region.
     pub sidebar: bool,
@@ -35,6 +37,8 @@ impl Default for ChromeSpec {
         Self {
             menu: true,
             title: None,
+            minimize: true,
+            maximize: true,
             close: true,
             sidebar: true,
             status: true,
@@ -42,15 +46,21 @@ impl Default for ChromeSpec {
     }
 }
 
-/// Mutable chrome state.
+/// Mutable chrome state — the app publishes window state here.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ChromeState {
     pub sidebar_open: bool,
+    /// Window has keyboard focus; unfocused chrome renders dimmed.
+    pub focused: bool,
+    /// Window is maximized; the maximize button then offers restore.
+    pub maximized: bool,
 }
 
 /// Button ids claimed by the chrome in the shared `UiState` id space.
 pub const CHROME_ID_MENU: u32 = 1;
 pub const CHROME_ID_CLOSE: u32 = 2;
+pub const CHROME_ID_MINIMIZE: u32 = 3;
+pub const CHROME_ID_MAXIMIZE: u32 = 4;
 
 /// Result of one chrome draw pass.
 pub struct ChromeFrame {
@@ -59,6 +69,8 @@ pub struct ChromeFrame {
     /// this pass.
     pub content: (f32, f32, f32, f32),
     pub close_clicked: bool,
+    pub minimize_clicked: bool,
+    pub maximize_clicked: bool,
     /// Sidebar visibility changed this pass — expect one more frame to show it.
     pub sidebar_toggled: bool,
 }
@@ -68,6 +80,8 @@ struct Layout {
     status_h: f32,
     sidebar_w: f32,
     menu_rect: Option<Rect>,
+    min_rect: Option<Rect>,
+    max_rect: Option<Rect>,
     close_rect: Option<Rect>,
 }
 
@@ -89,7 +103,11 @@ impl Chrome {
 
     fn layout(&self, pw: f32, ph: f32, rem: f32) -> Layout {
         let _ = ph;
-        let header_on = self.spec.menu || self.spec.title.is_some() || self.spec.close;
+        let header_on = self.spec.menu
+            || self.spec.title.is_some()
+            || self.spec.minimize
+            || self.spec.maximize
+            || self.spec.close;
         let header_h = if header_on { (rem * 3.25).round() } else { 0.0 };
         let status_h = if self.spec.status { (rem * 2.0).round() } else { 0.0 };
         let sidebar_w = if self.spec.sidebar && self.state.sidebar_open {
@@ -103,17 +121,39 @@ impl Chrome {
         let menu_rect = self.spec.menu.then(|| {
             Rect::new((rem * 0.6).round(), btn_y, (rem * 2.1).round(), btn_h)
         });
-        let icon = (rem * 2.0).round();
+
+        // Caption cluster, right to left: close, maximize, minimize.
+        let cap_w = (rem * 2.0).round();
+        let cap_h = (rem * 2.0).round();
+        let cap_y = (header_h - cap_h) * 0.5;
+        let gap = (rem * 0.25).round();
+        let mut rx = pw - rem * 0.6 - cap_w;
         let close_rect = self
             .spec
             .close
-            .then(|| Rect::new(pw - rem * 0.6 - icon, btn_y, icon, icon));
+            .then(|| Rect::new(rx, cap_y, cap_w, cap_h));
+        if self.spec.close {
+            rx -= cap_w + gap;
+        }
+        let max_rect = self
+            .spec
+            .maximize
+            .then(|| Rect::new(rx, cap_y, cap_w, cap_h));
+        if self.spec.maximize {
+            rx -= cap_w + gap;
+        }
+        let min_rect = self
+            .spec
+            .minimize
+            .then(|| Rect::new(rx, cap_y, cap_w, cap_h));
 
         Layout {
             header_h,
             status_h,
             sidebar_w,
             menu_rect,
+            min_rect,
+            max_rect,
             close_rect,
         }
     }
@@ -139,7 +179,17 @@ impl Chrome {
         let rem = theme.rem;
         let mut l = self.layout(pw, ph, rem);
         let mut close_clicked = false;
+        let mut minimize_clicked = false;
+        let mut maximize_clicked = false;
         let mut sidebar_toggled = false;
+
+        // Focused/unfocused: chrome stays on the same background, foreground
+        // dims (native title-bar convention).
+        let fg = if self.state.focused {
+            theme.text
+        } else {
+            theme.text_muted
+        };
 
         if l.header_h > 0.0 {
             ui.scene.rect(0.0, 0.0, pw, l.header_h, theme.shade2);
@@ -164,8 +214,27 @@ impl Chrome {
                     x.round(),
                     (l.header_h * 0.5 + fs * 0.34).round(),
                     fs,
-                    theme.text,
+                    fg,
                 );
+            }
+
+            if let Some(r) = l.min_rect {
+                if ui.button(CHROME_ID_MINIMIZE, r, "", "", ButtonVariant::Ghost) {
+                    minimize_clicked = true;
+                }
+                caption_glyph(ui, CaptionGlyph::Minimize, r, rem, fg);
+            }
+
+            if let Some(r) = l.max_rect {
+                let kind = if self.state.maximized {
+                    CaptionGlyph::Restore
+                } else {
+                    CaptionGlyph::Maximize
+                };
+                if ui.button(CHROME_ID_MAXIMIZE, r, "", "", ButtonVariant::Ghost) {
+                    maximize_clicked = true;
+                }
+                caption_glyph(ui, kind, r, rem, fg);
             }
 
             if let Some(r) = l.close_rect {
@@ -215,6 +284,8 @@ impl Chrome {
         ChromeFrame {
             content: Self::content_rect(&l, pw, ph),
             close_clicked,
+            minimize_clicked,
+            maximize_clicked,
             sidebar_toggled,
         }
     }
@@ -227,11 +298,14 @@ impl Chrome {
         Self::content_rect(&l, win_w as f32, win_h as f32)
     }
 
-    /// True when a press at `cursor` lands on a chrome control (menu/close) and
-    /// must be routed into the `UiState` press path instead of the drag zone.
+    /// True when a press at `cursor` lands on a chrome control (menu/caption
+    /// buttons) and must be routed into the `UiState` press path instead of the
+    /// drag zone.
     pub fn over_control(&self, cursor: (f32, f32), pw: f32, ph: f32, rem: f32) -> bool {
         let l = self.layout(pw, ph, rem);
         l.menu_rect.is_some_and(|r| r.contains(cursor.0, cursor.1))
+            || l.min_rect.is_some_and(|r| r.contains(cursor.0, cursor.1))
+            || l.max_rect.is_some_and(|r| r.contains(cursor.0, cursor.1))
             || l.close_rect.is_some_and(|r| r.contains(cursor.0, cursor.1))
     }
 
@@ -246,7 +320,58 @@ impl Chrome {
             .menu_rect
             .map(|r| r.x + r.w)
             .unwrap_or(rem * 0.6);
-        let right = l.close_rect.map(|r| r.x).unwrap_or(pw);
+        let right = l
+            .min_rect
+            .or(l.max_rect)
+            .or(l.close_rect)
+            .map(|r| r.x)
+            .unwrap_or(pw);
         cursor.0 >= left && cursor.0 < right
     }
+}
+
+/// Caption-button glyphs drawn as vector primitives — geometric symbols that
+/// native chrome draws itself, not icon-font glyphs.
+enum CaptionGlyph {
+    Minimize,
+    Maximize,
+    Restore,
+}
+
+fn caption_glyph(ui: &mut Ui, kind: CaptionGlyph, r: Rect, rem: f32, color: (u8, u8, u8, u8)) {
+    let t = (rem * 0.08).round().max(1.0);
+    let cx = r.x + r.w * 0.5;
+    let cy = r.y + r.h * 0.5;
+    let s = (rem * 0.625).round();
+    let h = s * 0.5;
+
+    match kind {
+        CaptionGlyph::Minimize => {
+            ui.scene.line(cx - h, cy, cx + h, cy, t, color);
+        }
+        CaptionGlyph::Maximize => {
+            square_outline(ui, cx - h, cy - h, s, s, t, color);
+        }
+        CaptionGlyph::Restore => {
+            let o = (rem * 0.14).round();
+            // Back square (up-right), then front square (down-left) over it.
+            square_outline(ui, cx - h + o, cy - h - o, s - o, s - o, t, color);
+            square_outline(ui, cx - h, cy - h + o, s - o, s - o, t, color);
+        }
+    }
+}
+
+fn square_outline(
+    ui: &mut Ui,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    t: f32,
+    color: (u8, u8, u8, u8),
+) {
+    ui.scene.line(x, y, x + w, y, t, color);
+    ui.scene.line(x, y + h, x + w, y + h, t, color);
+    ui.scene.line(x, y, x, y + h, t, color);
+    ui.scene.line(x + w, y, x + w, y + h, t, color);
 }
