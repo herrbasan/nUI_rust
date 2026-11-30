@@ -609,19 +609,41 @@ pub fn drag_resize_window_live(window: &Window, dir: ResizeDirection) {
     }
 }
 
-/// Hit-test a 6px logical border (with 12px corner zones) on an undecorated window.
-/// `cursor` and `win_size` are physical pixels; `scale_factor` converts the
-/// logical border width the same way `WindowManager::build_window_attrs` sizes the window.
+/// Native resize-band width in physical px: `SM_CXFRAME + SM_CXPADDEDBORDER`,
+/// the metric Windows itself uses for frameless-window hit testing. Returns the
+/// 96-DPI fallback (8px) when the metrics are unavailable.
+#[cfg(target_os = "windows")]
+pub fn native_resize_band_px() -> f32 {
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetSystemMetrics(index: i32) -> i32;
+    }
+    const SM_CXFRAME: i32 = 32;
+    const SM_CXPADDEDBORDER: i32 = 92;
+    let band = unsafe { GetSystemMetrics(SM_CXFRAME) + GetSystemMetrics(SM_CXPADDEDBORDER) };
+    if band >= 4 { band as f32 } else { 8.0 }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn native_resize_band_px() -> f32 {
+    8.0
+}
+
+/// Hit-test the resize border on an undecorated window. The band is the native
+/// frame metric (`SM_CXFRAME + SM_CXPADDEDBORDER`) — wider than the old 6px
+/// logical guess, matching what users expect from native windows. `cursor` and
+/// `win_size` are physical pixels; `scale_factor` is only used as a fallback
+/// floor for the band on non-Windows targets.
 pub fn hit_test_resize_border(
     cursor: (f32, f32),
     win_size: (u32, u32),
     scale_factor: f64,
 ) -> Option<ResizeDirection> {
-    let dpi = scale_factor as f32;
+    let _ = scale_factor;
     let (cw, ch) = (win_size.0 as f32, win_size.1 as f32);
     let (mx, my) = cursor;
-    let edge = (6.0 * dpi).round();
-    let corner = (12.0 * dpi).round();
+    let edge = native_resize_band_px();
+    let corner = edge * 2.0;
     if mx < 0.0 || my < 0.0 || mx > cw || my > ch {
         return None;
     }

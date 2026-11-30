@@ -159,9 +159,15 @@ impl Chrome {
     }
 
     fn content_rect(l: &Layout, pw: f32, ph: f32) -> (f32, f32, f32, f32) {
-        let x = l.sidebar_w;
+        // The resize band stays chrome-owned on every window edge: a pane
+        // (especially a WebView2 child HWND) covering the band would swallow
+        // the mouse there and the edge could never be grabbed. Left insets to
+        // max(sidebar, band) so the band survives a closed sidebar; right and
+        // bottom bands overlap the status strip, which is chrome anyway.
+        let band = crate::native_resize_band_px();
+        let x = l.sidebar_w.max(band);
         let y = l.header_h;
-        let w = (pw - x).max(0.0);
+        let w = (pw - x - band).max(0.0);
         let h = (ph - y - l.status_h).max(0.0);
         (x, y, w, h)
     }
