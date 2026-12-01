@@ -146,6 +146,11 @@ pub const ICON_SEARCH: &str = "\u{e8b6}";
 pub const ICON_SETTINGS: &str = "\u{e8b8}";
 pub const ICON_DARK_MODE: &str = "\u{e3a7}"; // brightness_2 (crescent moon)
 pub const ICON_LIGHT_MODE: &str = "\u{e3e4}"; // flare (sun)
+/// Half-filled star-sun — the web nui sprite's `brightness` glyph, injected
+/// into the icon font at U+E900 (PUA) so both nui sides ship the identical
+/// icon (Material Symbols' `contrast` and the classic set's `brightness_6`
+/// were the rejected stand-ins: one absent, one mirrored fill).
+pub const ICON_CONTRAST: &str = "\u{e900}";
 pub const ICON_EQ: &str = "\u{e01d}";
 pub const ICON_VOLUME: &str = "\u{e050}";
 pub const ICON_LOCK: &str = "\u{e897}";

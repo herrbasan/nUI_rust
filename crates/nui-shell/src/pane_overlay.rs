@@ -85,6 +85,7 @@ extern "system" {
     fn EndPaint(hwnd: isize, paint: *const PAINTSTRUCT) -> i32;
     fn DestroyWindow(hwnd: isize) -> i32;
     fn ValidateRect(hwnd: isize, rect: *const RECT) -> i32;
+    fn InvalidateRect(hwnd: isize, rect: *const RECT, erase: i32) -> i32;
 }
 
 #[repr(C)]
@@ -204,23 +205,24 @@ unsafe extern "system" fn overlay_proc(hwnd: isize, msg: u32, wp: usize, lp: isi
             }
             0
         }
-        // The strips fill with the app's band_color (the pane background) so
-        // their composed content is DEFINED in every mode — a plain
-        // never-painted child can compose stale backbuffer pixels and a
-        // layered one pure black. Over the pane's own edges the fill is the
-        // page background: invisible. The strips' region excludes the chrome
-        // strips by construction, so no compositing mode can seam header or
-        // status.
+        // Layered mode: fill with the app's band_color so the surface the
+        // alpha composes is DEFINED (an unpainted layered window can compose
+        // black). Plain mode: fill NOTHING — field-approved invisible; an
+        // unpainted plain child composes nothing and the pane (including its
+        // scrollbar) keeps every pixel, across resizes and erases alike.
         WM_ERASEBKGND => {
-            let brush = GetWindowLongPtrW(hwnd, GWLP_USERDATA);
-            let dc = if wp != 0 { wp as isize } else { 0 };
-            if brush != 0 {
-                if dc != 0 {
-                    fill_client(hwnd, dc, brush);
+            let layered = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_LAYERED as isize != 0;
+            if layered {
+                let brush = GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+                if brush != 0 {
+                    let dc = if wp != 0 { wp as isize } else { 0 };
+                    if dc != 0 {
+                        fill_client(hwnd, dc, brush);
+                    }
+                    return 1;
                 }
-                return 1;
             }
-            DefWindowProcW(hwnd, msg, wp, lp)
+            1
         }
         WM_PAINT => {
             // Layered mode: paint the band_color fill so the surface the
@@ -404,6 +406,32 @@ impl PaneEdgeOverlay {
                 );
             }
             // rgn is owned by the window now (SetWindowRgn takes ownership).
+        }
+    }
+    /// Swap the band fill color (e.g. when the pane's own theme flips and
+    /// the strips should follow). Visible in layered mode; plain mode never
+    /// composes, so this only keeps the stored color correct there.
+    pub fn set_band_color(&mut self, band_color: (u8, u8, u8, u8)) {
+        unsafe {
+            let brush = CreateSolidBrush(
+                band_color.0 as u32
+                    | (band_color.1 as u32) << 8
+                    | (band_color.2 as u32) << 16,
+            );
+            if brush == 0 {
+                eprintln!(
+                    "[pane-overlay] CreateSolidBrush FAILED err={}",
+                    GetLastError()
+                );
+                return;
+            }
+            let old = GetWindowLongPtrW(self.hwnd, GWLP_USERDATA);
+            SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, brush);
+            self.brush = brush;
+            if old != 0 {
+                DeleteObject(old);
+            }
+            InvalidateRect(self.hwnd, std::ptr::null(), 1);
         }
     }
 }

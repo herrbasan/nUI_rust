@@ -835,7 +835,7 @@ mod tests {
     /// you can see — it renders `.notdef`, or nothing at all, so it has to be asserted.
     #[test]
     fn all_icon_constants_rasterize_with_ink() {
-        const ICONS: [(&str, &str); 26] = [
+        const ICONS: [(&str, &str); 27] = [
             ("ICON_PLAY", crate::widgets::ICON_PLAY),
             ("ICON_PAUSE", crate::widgets::ICON_PAUSE),
             ("ICON_PREV", crate::widgets::ICON_PREV),
@@ -848,6 +848,7 @@ mod tests {
             ("ICON_SETTINGS", crate::widgets::ICON_SETTINGS),
             ("ICON_DARK_MODE", crate::widgets::ICON_DARK_MODE),
             ("ICON_LIGHT_MODE", crate::widgets::ICON_LIGHT_MODE),
+            ("ICON_CONTRAST", crate::widgets::ICON_CONTRAST),
             ("ICON_EQ", crate::widgets::ICON_EQ),
             ("ICON_VOLUME", crate::widgets::ICON_VOLUME),
             ("ICON_LOCK", crate::widgets::ICON_LOCK),

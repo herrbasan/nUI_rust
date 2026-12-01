@@ -2,8 +2,9 @@
 //! furniture: header (menu · title · close), collapsible sidebar rail, and a
 //! bottom status strip under the scrollable content region.
 //!
-//! Every part is optional; `ChromeSpec::default()` enables everything, so a
-//! boilerplate app gets full chrome for free and opts out per part:
+//! Every part is optional; `ChromeSpec::default()` enables every structural
+//! part (the theme toggle opts in — it is an app affordance, not furniture),
+//! so a boilerplate app gets full chrome for free and opts out per part:
 //!
 //! ```ignore
 //! let chrome = Chrome::new(ChromeSpec { status: false, ..Default::default() });
@@ -12,7 +13,9 @@
 //! Chrome claims `UiState` button ids 1 (close) and 2 (menu); apps pick other
 //! ids for their own widgets.
 
-use nui::{ButtonVariant, FontFace, Rect, Theme, Ui, ICON_CLOSE, ICON_MENU};
+use nui::{
+    ButtonVariant, FontFace, Rect, Theme, Ui, ICON_CLOSE, ICON_CONTRAST, ICON_MENU,
+};
 
 /// Which chrome parts are enabled. Default: all structural parts on, no title
 /// text until the app supplies one.
@@ -40,6 +43,10 @@ pub struct ChromeSpec {
     /// e.g. a WebView2 child with `install_pane_edge_resize` applied. Default:
     /// false (the band stays chrome-owned and the pane is inset).
     pub full_bleed_pane: bool,
+    /// Header-right light/dark toggle button, left of the caption cluster.
+    /// The app flips its theme when `ChromeFrame::theme_toggled` fires.
+    /// Default: false (opt-in).
+    pub theme_toggle: bool,
 }
 
 impl Default for ChromeSpec {
@@ -54,6 +61,7 @@ impl Default for ChromeSpec {
             status: true,
             band_color: None,
             full_bleed_pane: false,
+            theme_toggle: false,
         }
     }
 }
@@ -62,7 +70,8 @@ impl Default for ChromeSpec {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ChromeState {
     pub sidebar_open: bool,
-    /// Window has keyboard focus; unfocused chrome renders dimmed.
+    /// Window has keyboard focus; unfocused chrome steps back a shade and
+    /// renders dimmed foreground.
     pub focused: bool,
     /// Window is maximized; the maximize button then offers restore.
     pub maximized: bool,
@@ -73,6 +82,7 @@ pub const CHROME_ID_MENU: u32 = 1;
 pub const CHROME_ID_CLOSE: u32 = 2;
 pub const CHROME_ID_MINIMIZE: u32 = 3;
 pub const CHROME_ID_MAXIMIZE: u32 = 4;
+pub const CHROME_ID_THEME: u32 = 5;
 
 /// Result of one chrome draw pass.
 pub struct ChromeFrame {
@@ -83,6 +93,7 @@ pub struct ChromeFrame {
     pub close_clicked: bool,
     pub minimize_clicked: bool,
     pub maximize_clicked: bool,
+    pub theme_toggled: bool,
     /// Sidebar visibility changed this pass — expect one more frame to show it.
     pub sidebar_toggled: bool,
 }
@@ -95,6 +106,7 @@ struct Layout {
     min_rect: Option<Rect>,
     max_rect: Option<Rect>,
     close_rect: Option<Rect>,
+    mode_rect: Option<Rect>,
 }
 
 /// Owns spec + state and draws/hit-tests the standard chrome around an app
@@ -158,6 +170,13 @@ impl Chrome {
             .spec
             .minimize
             .then(|| Rect::new(rx, cap_y, cap_w, cap_h));
+        if self.spec.minimize {
+            rx -= cap_w + gap;
+        }
+        let mode_rect = self
+            .spec
+            .theme_toggle
+            .then(|| Rect::new(rx, cap_y, cap_w, cap_h));
 
         Layout {
             header_h,
@@ -167,6 +186,7 @@ impl Chrome {
             min_rect,
             max_rect,
             close_rect,
+            mode_rect,
         }
     }
 
@@ -200,22 +220,28 @@ impl Chrome {
         let mut close_clicked = false;
         let mut minimize_clicked = false;
         let mut maximize_clicked = false;
+        let mut theme_toggled = false;
         let mut sidebar_toggled = false;
 
-        // Focused/unfocused: chrome stays on the same background, foreground
-        // dims (native title-bar convention).
-        let fg = if self.state.focused {
-            theme.text
-        } else {
-            theme.text_muted
+        // Focused/unfocused chrome background + foreground: dark theme steps
+        // one shade darker when focused; light theme uses the deeper ladder
+        // steps — the 250/240 band sits too close to the white window
+        // background to read at all. Light focused flips the foreground to
+        // white: a dark strip with dark text would be unreadable.
+        let (chrome_bg, fg) = match (theme.dark, self.state.focused) {
+            (true, true) => (theme.shade1, theme.text),
+            (true, false) => (theme.shade2, theme.text_muted),
+            (false, true) => (theme.shade5, theme.base),
+            (false, false) => (theme.shade4, theme.text_muted),
         };
 
         if l.header_h > 0.0 {
-            ui.scene.rect(0.0, 0.0, pw, l.header_h, theme.shade2);
+            ui.scene.rect(0.0, 0.0, pw, l.header_h, chrome_bg);
             ui.scene.rect(0.0, l.header_h - 1.0, pw, 1.0, theme.border2);
 
             if let Some(r) = l.menu_rect {
-                if ui.button(CHROME_ID_MENU, r, "", ICON_MENU, ButtonVariant::Ghost) {
+                let clicked = ghost_icon(ui, CHROME_ID_MENU, r, ICON_MENU, fg);
+                if clicked {
                     self.state.sidebar_open = !self.state.sidebar_open;
                     l = self.layout(pw, ph, rem);
                     sidebar_toggled = true;
@@ -256,8 +282,14 @@ impl Chrome {
                 caption_glyph(ui, kind, r, rem, fg);
             }
 
+            if let Some(r) = l.mode_rect {
+                if ghost_icon(ui, CHROME_ID_THEME, r, ICON_CONTRAST, fg) {
+                    theme_toggled = true;
+                }
+            }
+
             if let Some(r) = l.close_rect {
-                if ui.button(CHROME_ID_CLOSE, r, "", ICON_CLOSE, ButtonVariant::Ghost) {
+                if ghost_icon(ui, CHROME_ID_CLOSE, r, ICON_CLOSE, fg) {
                     close_clicked = true;
                 }
             }
@@ -277,11 +309,16 @@ impl Chrome {
         }
 
         if self.spec.status {
-            ui.scene.rect(0.0, ph - l.status_h, pw, l.status_h, theme.shade2);
+            ui.scene.rect(0.0, ph - l.status_h, pw, l.status_h, chrome_bg);
             ui.scene.rect(0.0, ph - l.status_h, pw, 1.0, theme.border2);
             let fs = theme.font_small();
             let baseline = (ph - l.status_h * 0.5 + fs * 0.34).round();
             let (left, right) = status.unwrap_or(("Ready", ""));
+            let status_fg = if !theme.dark && self.state.focused {
+                theme.base
+            } else {
+                theme.text_dim
+            };
             let _ = ui.scene.text(
                 ui.text_sys,
                 FontFace::Regular,
@@ -290,7 +327,7 @@ impl Chrome {
                 (rem * 0.8).round(),
                 baseline,
                 fs,
-                theme.text_dim,
+                status_fg,
             );
             if !right.is_empty() {
                 let adv = ui.text_sys.measure(FontFace::Regular, ui.font_engine, right, fs);
@@ -302,7 +339,7 @@ impl Chrome {
                     pw - rem * 0.8 - adv,
                     baseline,
                     fs,
-                    theme.text_dim,
+                    status_fg,
                 );
             }
         }
@@ -312,6 +349,7 @@ impl Chrome {
             close_clicked,
             minimize_clicked,
             maximize_clicked,
+            theme_toggled,
             sidebar_toggled,
         }
     }
@@ -333,6 +371,7 @@ impl Chrome {
             || l.min_rect.is_some_and(|r| r.contains(cursor.0, cursor.1))
             || l.max_rect.is_some_and(|r| r.contains(cursor.0, cursor.1))
             || l.close_rect.is_some_and(|r| r.contains(cursor.0, cursor.1))
+            || l.mode_rect.is_some_and(|r| r.contains(cursor.0, cursor.1))
     }
 
     /// True when a press at `cursor` lands on the header drag strip (excluding
@@ -347,7 +386,8 @@ impl Chrome {
             .map(|r| r.x + r.w)
             .unwrap_or(rem * 0.6);
         let right = l
-            .min_rect
+            .mode_rect
+            .or(l.min_rect)
             .or(l.max_rect)
             .or(l.close_rect)
             .map(|r| r.x)
@@ -362,6 +402,19 @@ enum CaptionGlyph {
     Minimize,
     Maximize,
     Restore,
+}
+
+/// Ghost hit target + icon drawn in the chrome's own foreground color — the
+/// button's `Ghost` variant picks its icon color from the theme, which goes
+/// dark-on-dark when the light theme's focused strip flips to white text.
+fn ghost_icon(ui: &mut Ui, id: u32, r: Rect, icon: &str, fg: (u8, u8, u8, u8)) -> bool {
+    let clicked = ui.button(id, r, "", "", ButtonVariant::Ghost);
+    let fs = ui.theme.font_xsmall();
+    let icon_sz = (fs * 1.2).round();
+    let cx = r.x + (r.w - icon_sz) * 0.5 + icon_sz * 0.5;
+    let cy = r.y + r.h * 0.5;
+    ui.scene.icon_centered(ui.text_sys, icon, cx, cy, icon_sz, fg);
+    clicked
 }
 
 fn caption_glyph(ui: &mut Ui, kind: CaptionGlyph, r: Rect, rem: f32, color: (u8, u8, u8, u8)) {
