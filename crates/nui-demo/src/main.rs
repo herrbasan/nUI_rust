@@ -2765,7 +2765,9 @@ fn main() {
     let mut extra_ops: usize = 0;
     let mut seconds: Option<f64> = None;
     let mut fps: f64 = 60.0;
-    let mut backend = BackendKind::Gpu;
+    // This machine is VRAM-starved: the softbuffer CPU renderer is the default;
+    // `--backend gpu` opts back into the GL path.
+    let mut backend = BackendKind::Cpu;
     let mut font_engine = FontEngine::Swash;
     let mut screenshot: Option<String> = None;
     let mut open_select = false;
@@ -2798,8 +2800,11 @@ fn main() {
                         || b.eq_ignore_ascii_case("softbuffer")
                     {
                         BackendKind::Cpu
-                    } else {
+                    } else if b.eq_ignore_ascii_case("gpu") || b.eq_ignore_ascii_case("gl") {
                         BackendKind::Gpu
+                    } else {
+                        eprintln!("[nui-demo] unknown backend '{b}' (cpu|gpu) — keeping default");
+                        backend
                     };
                 }
             }
