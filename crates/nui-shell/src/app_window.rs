@@ -60,20 +60,37 @@ pub struct PrimaryWindow {
     pub chrome: Chrome,
 }
 
+/// Reveal policy for the primary window. `Renderer::new` starts with a
+/// pending reveal; `Cloaked` must cancel it BEFORE any present so the first
+/// frame maps, uncloaks and focuses nothing — screenshot/capture runs stay
+/// invisible for their whole lifetime.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PrimaryReveal {
+    /// Reveal after the first presented frame (normal app launch).
+    Immediate,
+    /// Cancel the pending reveal; the window stays hidden + cloaked until the
+    /// app explicitly reveals or paints it.
+    Cloaked,
+}
+
 /// Create the primary app window from the spec: nui hidden-create renderer,
-/// reveal requested, taskbar grouping installed. The app still drives
-/// `RedrawRequested` / input events — this only replaces the boilerplate
-/// window setup.
+/// reveal handled per `reveal`, taskbar grouping installed. The app still
+/// drives `RedrawRequested` / input events — this only replaces the
+/// boilerplate window setup.
 pub fn create_primary(
     event_loop: &ActiveEventLoop,
     spec: &AppWindowSpec,
     theme_base: Option<Color>,
+    reveal: PrimaryReveal,
 ) -> PrimaryWindow {
     let base = theme_base.unwrap_or_else(|| Theme::dark(1.0).base);
     let attrs = WindowManager::build_window_attrs(&spec.window);
     let (window, mut renderer) = Renderer::new(event_loop, attrs, spec.backend, base);
     renderer.set_label(spec.window.key);
-    renderer.request_reveal();
+    match reveal {
+        PrimaryReveal::Immediate => renderer.request_reveal(),
+        PrimaryReveal::Cloaked => renderer.cloak_and_hide(),
+    }
     install_taskbar_group(&window);
     let chrome = Chrome::new(spec.chrome.clone());
     PrimaryWindow {

@@ -205,6 +205,22 @@ impl Chrome {
         (x, y, w, h)
     }
 
+    /// Chrome surface (header/status) background + foreground for the current
+    /// theme and focus state — the pair `draw` shades with. Dark theme steps
+    /// one shade darker when focused; light theme uses the deeper ladder
+    /// steps — the 250/240 band sits too close to the white window
+    /// background to read at all. Light focused flips the foreground to
+    /// white: a dark strip with dark text would be unreadable. Exposed so
+    /// apps whose own headers predate full chrome adoption shade identically.
+    pub fn surface_colors(&self, theme: &Theme) -> ((u8, u8, u8, u8), (u8, u8, u8, u8)) {
+        match (theme.dark, self.state.focused) {
+            (true, true) => (theme.shade1, theme.text),
+            (true, false) => (theme.shade2, theme.text_muted),
+            (false, true) => (theme.shade5, theme.base),
+            (false, false) => (theme.shade4, theme.text_muted),
+        }
+    }
+
     /// Draw all enabled chrome around the content region. Returns the content
     /// rect plus click outcomes resolved from `UiState` release state.
     pub fn draw(
@@ -223,17 +239,7 @@ impl Chrome {
         let mut theme_toggled = false;
         let mut sidebar_toggled = false;
 
-        // Focused/unfocused chrome background + foreground: dark theme steps
-        // one shade darker when focused; light theme uses the deeper ladder
-        // steps — the 250/240 band sits too close to the white window
-        // background to read at all. Light focused flips the foreground to
-        // white: a dark strip with dark text would be unreadable.
-        let (chrome_bg, fg) = match (theme.dark, self.state.focused) {
-            (true, true) => (theme.shade1, theme.text),
-            (true, false) => (theme.shade2, theme.text_muted),
-            (false, true) => (theme.shade5, theme.base),
-            (false, false) => (theme.shade4, theme.text_muted),
-        };
+        let (chrome_bg, fg) = self.surface_colors(&theme);
 
         if l.header_h > 0.0 {
             ui.scene.rect(0.0, 0.0, pw, l.header_h, chrome_bg);
@@ -407,7 +413,9 @@ enum CaptionGlyph {
 /// Ghost hit target + icon drawn in the chrome's own foreground color — the
 /// button's `Ghost` variant picks its icon color from the theme, which goes
 /// dark-on-dark when the light theme's focused strip flips to white text.
-fn ghost_icon(ui: &mut Ui, id: u32, r: Rect, icon: &str, fg: (u8, u8, u8, u8)) -> bool {
+/// Public for the same reason: apps with custom headers shade their ghost
+/// buttons with `surface_colors` fg through this helper.
+pub fn ghost_icon(ui: &mut Ui, id: u32, r: Rect, icon: &str, fg: (u8, u8, u8, u8)) -> bool {
     let clicked = ui.button(id, r, "", "", ButtonVariant::Ghost);
     let fs = ui.theme.font_xsmall();
     let icon_sz = (fs * 1.2).round();

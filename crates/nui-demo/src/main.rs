@@ -22,7 +22,10 @@ use nui::{
     ICON_MENU, ICON_MORE_VERT, ICON_NEXT, ICON_PAUSE, ICON_PLAY, ICON_PREV, ICON_RESTART,
     ICON_SEARCH, ICON_SETTINGS, ICON_SHUFFLE, ICON_TUNE, ICON_VOLUME,
 };
-use nui_shell::{WindowManager, WindowSpec};
+use nui_shell::{
+    create_primary, ghost_icon, AppWindowSpec, Chrome, ChromeSpec, PrimaryReveal, WindowManager,
+    WindowSpec,
+};
 
 /// Secondary window spec — the live `UiState` inspector.
 static INSPECTOR_SPEC: WindowSpec = WindowSpec {
@@ -34,6 +37,34 @@ static INSPECTOR_SPEC: WindowSpec = WindowSpec {
     min_height: 300.0,
     undecorated: true,
 };
+
+/// Primary window + chrome spec. The demo's custom header (web playground
+/// parity: menu bar, zoom menu, FPS badge) is richer than `ChromeSpec`, so
+/// the chrome part draws nothing — it carries focus state + geometry until
+/// the header migrates into the framework's chrome.
+fn primary_spec(backend: BackendKind) -> AppWindowSpec {
+    AppWindowSpec {
+        window: WindowSpec {
+            key: "primary",
+            title: "NUI Rust — Component Playground",
+            width: 1220.0,
+            height: 740.0,
+            min_width: 900.0,
+            min_height: 600.0,
+            undecorated: true,
+        },
+        chrome: ChromeSpec {
+            menu: false,
+            minimize: false,
+            maximize: false,
+            close: false,
+            sidebar: false,
+            status: false,
+            ..ChromeSpec::default()
+        },
+        backend,
+    }
+}
 
 const DEVICES: &[&str] = &[
     "WASAPI · Speakers (Realtek)",
@@ -238,6 +269,7 @@ struct App {
     cloaked_capture: bool,
     window: Option<std::sync::Arc<Window>>,
     renderer: Option<Renderer>,
+    chrome: Chrome,
     scene: Scene,
     text_sys: TextSystem,
     ui_state: UiState,
@@ -322,6 +354,7 @@ impl App {
             cloaked_capture: false,
             window: None,
             renderer: None,
+            chrome: Chrome::new(primary_spec(prefer_backend).chrome),
             scene: Scene::new(),
             text_sys: TextSystem::new(),
             ui_state: UiState::new(),
@@ -482,18 +515,22 @@ impl App {
             //    as the live window drag zone.
             // ================================================================
             let hdr_h = theme.header_height();
-            ui.scene.rect(0.0, 0.0, pw, hdr_h, theme.shade2);
+            // Focus shades: the header steps a shade when the window loses
+            // keyboard focus (dark shade2→shade1 unfocused/focused ordering is
+            // chrome's surface_colors table).
+            let (hdr_bg, hdr_fg) = self.chrome.surface_colors(&theme);
+            ui.scene.rect(0.0, 0.0, pw, hdr_h, hdr_bg);
             ui.scene.rect(0.0, hdr_h - 1.0, pw, 1.0, theme.border2);
 
             let btn_h = (rem * 1.75).round();
             let btn_y = (hdr_h - btn_h) * 0.5;
 
-            if ui.button(
+            if ghost_icon(
+                &mut ui,
                 89,
                 Rect::new((rem * 0.6).round(), btn_y, (rem * 2.1).round(), btn_h),
-                "",
                 ICON_MENU,
-                ButtonVariant::Ghost,
+                hdr_fg,
             ) {
                 self.sidebar_open = !self.sidebar_open;
             }
@@ -509,7 +546,7 @@ impl App {
                 (rem * 3.1).round(),
                 (hdr_h * 0.5 + title_fs * 0.34).round(),
                 title_fs,
-                theme.text,
+                hdr_fg,
             );
             ui.scene.pop_clip();
 
@@ -518,43 +555,34 @@ impl App {
             let icon_btn = (rem * 2.0).round();
             let btn_gap = rem * 0.25;
             let mut rx = pw - rem * 0.6 - icon_btn;
-            if ui.button(
+            if ghost_icon(
+                &mut ui,
                 90,
                 Rect::new(rx, btn_y, icon_btn, icon_btn),
-                "",
                 ICON_CLOSE,
-                ButtonVariant::Ghost,
+                hdr_fg,
             ) {
                 close_req = true;
             }
 
             rx -= icon_btn + btn_gap;
-            if ui.button(
-                98,
-                Rect::new(rx, btn_y, icon_btn, icon_btn),
-                "",
-                ICON_SETTINGS,
-                if self.show_status_dialog {
-                    ButtonVariant::Primary
-                } else {
-                    ButtonVariant::Ghost
-                },
-            ) {
+            let settings_r = Rect::new(rx, btn_y, icon_btn, icon_btn);
+            if self.show_status_dialog {
+                if ui.button(98, settings_r, "", ICON_SETTINGS, ButtonVariant::Primary) {
+                    self.show_status_dialog = !self.show_status_dialog;
+                }
+            } else if ghost_icon(&mut ui, 98, settings_r, ICON_SETTINGS, hdr_fg) {
                 self.show_status_dialog = !self.show_status_dialog;
             }
 
             rx -= icon_btn + btn_gap;
-            if ui.button(
-                91,
-                Rect::new(rx, btn_y, icon_btn, icon_btn),
-                "",
-                ICON_TUNE,
-                if self.secondary_windows.is_visible("inspector") {
-                    ButtonVariant::Primary
-                } else {
-                    ButtonVariant::Ghost
-                },
-            ) {
+            let inspector_r = Rect::new(rx, btn_y, icon_btn, icon_btn);
+            let inspector_active = self.secondary_windows.is_visible("inspector");
+            if inspector_active {
+                if ui.button(91, inspector_r, "", ICON_TUNE, ButtonVariant::Primary) {
+                    self.pending_window_toggles.push("inspector");
+                }
+            } else if ghost_icon(&mut ui, 91, inspector_r, ICON_TUNE, hdr_fg) {
                 self.pending_window_toggles.push("inspector");
             }
 
@@ -564,12 +592,12 @@ impl App {
             } else {
                 ICON_DARK_MODE
             };
-            if ui.button(
+            if ghost_icon(
+                &mut ui,
                 96,
                 Rect::new(rx, btn_y, icon_btn, icon_btn),
-                "",
                 th_icon,
-                ButtonVariant::Ghost,
+                hdr_fg,
             ) {
                 toggle_theme_req = true;
             }
@@ -2354,35 +2382,25 @@ impl ApplicationHandler for App {
         if self.window.is_some() {
             return;
         }
-        let mut attrs = Window::default_attributes()
-            .with_title("NUI Rust — Component Playground")
-            .with_inner_size(winit::dpi::LogicalSize::new(1220.0, 740.0))
-            .with_min_inner_size(winit::dpi::LogicalSize::new(900.0, 600.0))
-            .with_resizable(true)
-            .with_decorations(false);
-
-        #[cfg(target_os = "windows")]
-        {
-            use winit::platform::windows::{CornerPreference, WindowAttributesExtWindows};
-            attrs = attrs
-                .with_undecorated_shadow(true)
-                .with_corner_preference(CornerPreference::Round)
-                .with_border_color(Some(winit::platform::windows::Color::from_rgb(55, 55, 55)));
-        }
-
-        let (window, mut renderer) = Renderer::new(event_loop, attrs, self.prefer_backend, self.theme_base());
-        if self.cloaked_capture {
-            // `Renderer::new` starts with a pending reveal; cancelling it is what
-            // keeps the first present from mapping, uncloaking or focusing.
-            renderer.cloak_and_hide();
-            nui::diag::diag("nui-demo: cloaked capture — reveal cancelled");
+        let reveal = if self.cloaked_capture {
+            PrimaryReveal::Cloaked
         } else {
-            renderer.request_reveal();
-        }
-        let sz = window.inner_size();
+            PrimaryReveal::Immediate
+        };
+        let pw = create_primary(
+            event_loop,
+            &primary_spec(self.prefer_backend),
+            Some(self.theme_base()),
+            reveal,
+        );
+        let sz = pw.window.inner_size();
         self.size = (sz.width, sz.height);
-        self.window = Some(window.clone());
-        self.renderer = Some(renderer);
+        self.renderer = Some(pw.renderer);
+        self.chrome = pw.chrome;
+        self.window = Some(pw.window.clone());
+        if self.cloaked_capture {
+            nui::diag::diag("nui-demo: cloaked capture — reveal cancelled");
+        }
 
         if let Some(spec) = self.open_window_spec {
             if self.cloaked_capture {
@@ -2450,6 +2468,12 @@ impl ApplicationHandler for App {
             }
             WindowEvent::ModifiersChanged(m) => {
                 self.modifiers = m.state();
+            }
+            WindowEvent::Focused(focused) => {
+                self.chrome.state.focused = focused;
+                if let Some(w) = &self.window {
+                    w.request_redraw();
+                }
             }
             WindowEvent::CursorMoved { position, .. } => {
                 self.ui_state.cursor = (position.x as f32, position.y as f32);

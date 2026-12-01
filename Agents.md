@@ -72,7 +72,10 @@ Native Rust UI toolkit. Three crates:
   *Layout & Cards*, *Vectors & Canvas*, *Typography & Icons*, *Virtual List 10k*, *Menus & Overlays*)
   in a real app shell: undecorated header (empty middle = live drag zone), menu bar, animated
   collapsible sidebar, right-click context menu, modal dialog. Plus a secondary `UiState` Inspector
-  window (`W`) and dropzone preview (`D`); resizable via edge/corner hit-testing. Supports
+  window (`W`) and dropzone preview (`D`); resizable via edge/corner hit-testing. Primary window
+  comes from `nui_shell::create_primary` (noop `ChromeSpec` — the demo's custom header carries
+  focus shades via `Chrome::surface_colors`/`ghost_icon` until it migrates into real chrome).
+  Supports
   `--screenshot <path.png>` for visual verification. **The iteration surface for nui design work.**
   A `--screenshot` run is fully cloaked: every window stays hidden and `DWMWA_CLOAK`ed, no
   reveal/focus call is made, and the capture frames come from the loop tick (a hidden window is
