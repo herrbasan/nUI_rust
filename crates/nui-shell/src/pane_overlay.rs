@@ -8,13 +8,16 @@
 //! with prev=0), so no guard we install on the pane can be trusted.
 //!
 //! The answer: never touch the pane. The shell creates its OWN child window
-//! — same thread, so its wndproc is ours by construction — sized to the
-//! parent's client rect with `SetWindowRgn` limiting it to the resize-band
-//! ring (the pane shows through everywhere else), `LWA_ALPHA` at 1/255 so the
-//! band is visually the pane's own pixels, and a wndproc that answers native
-//! `HT*` codes and forwards `WM_NCLBUTTONDOWN` to the parent, where Windows
-//! runs its own modal resize loop. Any embedded window can do anything it
-//! likes underneath; the band is always ours.
+//! — same thread, so its wndproc is ours by construction — limited by
+//! `SetWindowRgn` to the resize-band columns WITHIN the pane area (the app
+//! supplies the pane's content rect; the chrome strips above and below are
+//! never covered, so nothing the overlay composes can seam the chrome),
+//! `LWA_ALPHA` at 1/255 so the band is visually the pane's own pixels, a fill
+//! of the app's `band_color` (the pane background — invisible on the pane's
+//! own edges), and a wndproc that answers native `HT*` codes and forwards
+//! `WM_NCLBUTTONDOWN` to the parent, where Windows runs its own modal resize
+//! loop. Any embedded window can do anything it likes underneath; the band is
+//! always ours.
 
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::sync::OnceLock;
@@ -69,14 +72,37 @@ extern "system" {
         cy: i32,
         flags: u32,
     ) -> i32;
-    fn GetWindowRect(hwnd: isize, rect: *mut [i32; 4]) -> i32;
-    fn GetClientRect(hwnd: isize, rect: *mut [i32; 4]) -> i32;
+    fn GetWindowRect(hwnd: isize, rect: *mut RECT) -> i32;
+    fn GetClientRect(hwnd: isize, rect: *mut RECT) -> i32;
     fn CreateRectRgn(x0: i32, y0: i32, x1: i32, y1: i32) -> isize;
     fn CombineRgn(dest: isize, a: isize, b: isize, mode: i32) -> i32;
     fn DeleteObject(obj: isize) -> i32;
     fn GetParent(hwnd: isize) -> isize;
     fn SendMessageW(hwnd: isize, msg: u32, wp: usize, lp: isize) -> isize;
-    fn ValidateRect(hwnd: isize, rect: *const [i32; 4]) -> i32;
+    fn CreateSolidBrush(color: u32) -> isize;
+    fn FillRect(dc: isize, rect: *const RECT, brush: isize) -> i32;
+    fn BeginPaint(hwnd: isize, paint: *mut PAINTSTRUCT) -> isize;
+    fn EndPaint(hwnd: isize, paint: *const PAINTSTRUCT) -> i32;
+    fn DestroyWindow(hwnd: isize) -> i32;
+    fn ValidateRect(hwnd: isize, rect: *const RECT) -> i32;
+}
+
+#[repr(C)]
+struct RECT {
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+}
+
+#[repr(C)]
+struct PAINTSTRUCT {
+    hdc: isize,
+    f_erase: i32,
+    rc_paint: RECT,
+    f_restore: i32,
+    f_inc_update: i32,
+    rgb_reserved: [u8; 32],
 }
 
 type WndProc = unsafe extern "system" fn(isize, u32, usize, isize) -> isize;
@@ -113,8 +139,9 @@ const WS_VISIBLE: u32 = 0x1000_0000;
 const WS_EX_LAYERED: u32 = 0x0008_0000;
 const LWA_ALPHA: u32 = 0x2;
 const GWL_EXSTYLE: i32 = -20;
-const RGN_DIFF: i32 = 4;
+const RGN_OR: i32 = 2;
 const SWP_NOACTIVATE: u32 = 0x0010;
+const GWLP_USERDATA: i32 = -21;
 
 static CLASS_REGISTERED: OnceLock<()> = OnceLock::new();
 
@@ -124,20 +151,20 @@ unsafe extern "system" fn overlay_proc(hwnd: isize, msg: u32, wp: usize, lp: isi
         // winit undecorated windows) with the native band metric.
         WM_NCHITTEST => {
             let parent = GetParent(hwnd);
-            let mut rect = [0i32; 4];
+            let mut rect = RECT { left: 0, top: 0, right: 0, bottom: 0 };
             if parent != 0 && GetWindowRect(parent, &mut rect) != 0 {
                 let x = (lp & 0xFFFF) as u16 as i16 as i32;
                 let y = ((lp >> 16) & 0xFFFF) as u16 as i16 as i32;
                 let band = crate::native_resize_band_px() as i32;
                 let corner = (band as f32 * BAND_CORNER_FACTOR) as i32;
-                let on_l = x - rect[0] < band;
-                let on_r = rect[2] - x < band;
-                let on_t = y - rect[1] < band;
-                let on_b = rect[3] - y < band;
-                let in_corner_l = x - rect[0] < corner;
-                let in_corner_r = rect[2] - x < corner;
-                let in_corner_t = y - rect[1] < corner;
-                let in_corner_b = rect[3] - y < corner;
+                let on_l = x - rect.left < band;
+                let on_r = rect.right - x < band;
+                let on_t = y - rect.top < band;
+                let on_b = rect.bottom - y < band;
+                let in_corner_l = x - rect.left < corner;
+                let in_corner_r = rect.right - x < corner;
+                let in_corner_t = y - rect.top < corner;
+                let in_corner_b = rect.bottom - y < corner;
                 if in_corner_l && in_corner_t {
                     return HTTOPLEFT;
                 }
@@ -177,13 +204,49 @@ unsafe extern "system" fn overlay_proc(hwnd: isize, msg: u32, wp: usize, lp: isi
             }
             0
         }
-        // Invisible for all modes: the overlay must NEVER paint. Its surface
-        // composes nothing visible over the pane/chrome (null brush, no
-        // erase, no paint — measured invisible in the field). Painting it
-        // (band_color fill) was tried and produced dark seams across the
-        // header and status strips — reverted.
-        WM_ERASEBKGND => 1,
+        // The strips fill with the app's band_color (the pane background) so
+        // their composed content is DEFINED in every mode — a plain
+        // never-painted child can compose stale backbuffer pixels and a
+        // layered one pure black. Over the pane's own edges the fill is the
+        // page background: invisible. The strips' region excludes the chrome
+        // strips by construction, so no compositing mode can seam header or
+        // status.
+        WM_ERASEBKGND => {
+            let brush = GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+            let dc = if wp != 0 { wp as isize } else { 0 };
+            if brush != 0 {
+                if dc != 0 {
+                    fill_client(hwnd, dc, brush);
+                }
+                return 1;
+            }
+            DefWindowProcW(hwnd, msg, wp, lp)
+        }
         WM_PAINT => {
+            // Layered mode: paint the band_color fill so the surface the
+            // alpha composes is DEFINED (an unpainted layered window can
+            // compose black). Plain mode: never paint — field-approved
+            // invisible; an unpainted plain child composes nothing and the
+            // pane (including its scrollbar) keeps every pixel.
+            if GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_LAYERED as isize != 0 {
+                let brush = GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+                if brush != 0 {
+                    let mut paint = PAINTSTRUCT {
+                        hdc: 0,
+                        f_erase: 0,
+                        rc_paint: RECT { left: 0, top: 0, right: 0, bottom: 0 },
+                        f_restore: 0,
+                        f_inc_update: 0,
+                        rgb_reserved: [0; 32],
+                    };
+                    let dc = BeginPaint(hwnd, &mut paint);
+                    if dc != 0 {
+                        fill_client(hwnd, dc, brush);
+                        EndPaint(hwnd, &paint);
+                        return 0;
+                    }
+                }
+            }
             ValidateRect(hwnd, std::ptr::null());
             0
         }
@@ -191,16 +254,27 @@ unsafe extern "system" fn overlay_proc(hwnd: isize, msg: u32, wp: usize, lp: isi
     }
 }
 
+unsafe fn fill_client(hwnd: isize, dc: isize, brush: isize) {
+    let mut client = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+    if GetClientRect(hwnd, &mut client) != 0 {
+        FillRect(dc, &client, brush);
+    }
+}
+
 /// One overlay per app window. Keep it alive as long as the window; call
-/// [`update`](Self::update) on every parent size change (and once after
-/// creation) to track the parent and re-cut the region.
+/// [`update`](Self::update) with the pane's content rect on every parent size
+/// change (and once after creation) to track the parent and re-cut the
+/// region.
 pub struct PaneEdgeOverlay {
     hwnd: isize,
+    brush: isize,
 }
 
 impl PaneEdgeOverlay {
-    /// Create the overlay above all other children of `window`.
-    pub fn install(window: &Window) -> Option<Self> {
+    /// Create the overlay above all other children of `window`. `band_color`
+    /// is the pane's own background color — the strips fill with it so they
+    /// read as pane pixels instead of a compositing surprise.
+    pub fn install(window: &Window, band_color: (u8, u8, u8, u8)) -> Option<Self> {
         let parent = match window.window_handle() {
             Ok(wh) => match wh.as_raw() {
                 RawWindowHandle::Win32(h) => h.hwnd.get() as isize,
@@ -218,7 +292,7 @@ impl PaneEdgeOverlay {
                     instance: 0,
                     icon: 0,
                     cursor: 0,
-                    // NULL_BRUSH: erase is fully app-controlled.
+                    // No class brush: erase is per-window via the app color.
                     background: 0,
                     menu_name: std::ptr::null(),
                     class_name: CLASS_NAME.as_ptr(),
@@ -231,10 +305,21 @@ impl PaneEdgeOverlay {
                     );
                 }
             });
-            // The overlay never paints (null brush, erase=1, paint=validate):
-            // its strips are invisible over whatever is beneath. The
-            // layered-alpha attempt is kept as a first-choice transparency
-            // upgrade; when it fails, plain still composes nothing.
+            let brush = CreateSolidBrush(
+                band_color.0 as u32
+                    | (band_color.1 as u32) << 8
+                    | (band_color.2 as u32) << 16,
+            );
+            if brush == 0 {
+                eprintln!(
+                    "[pane-overlay] CreateSolidBrush FAILED err={}",
+                    GetLastError()
+                );
+                return None;
+            }
+            // Post-creation layered: the defined fill composes at 0.4% alpha —
+            // imperceptible; when layering fails, plain composes the same fill
+            // opaquely (still the pane's own color on the pane's edges).
             SetLastError(0);
             let hwnd = CreateWindowExW(
                 0,
@@ -253,47 +338,64 @@ impl PaneEdgeOverlay {
             let err = GetLastError();
             if hwnd == 0 {
                 eprintln!("[pane-overlay] create(plain) FAILED err={err} parent={parent}");
+                DeleteObject(brush);
                 return None;
             }
-            // Post-creation layered: invisible yet hit-tested (alpha 0 would
-            // pass input through, alpha 1 composes 0.4% — imperceptible).
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, brush);
             let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
             let mode = if SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | WS_EX_LAYERED as isize) != 0
                 && SetLayeredWindowAttributes(hwnd, 0, OVERLAY_ALPHA, LWA_ALPHA) != 0
             {
                 "layered-post"
             } else {
+                // Layered style WITHOUT attributes = never rendered and
+                // hit-test routing undefined. Revert so the window is a
+                // genuine plain child: composes nothing (no paint in the
+                // wndproc), hit-tested by its region.
+                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex);
                 "plain"
             };
             eprintln!("[pane-overlay] created hwnd={hwnd} parent={parent} mode={mode}");
-            Some(Self { hwnd })
+            Some(Self { hwnd, brush })
         }
     }
 
-    /// Track the parent: size the overlay to the parent client rect, cut the
-    /// region to the band ring, and raise above the pane. Call on every parent
+    /// Track the parent: position the overlay over the pane's vertical span
+    /// (`content` = the pane's content rect in physical client px, the same
+    /// rect the pane itself is sized to), cut the region to the left/right
+    /// band columns, and raise above the pane. Call on every parent
     /// `Resized`.
-    pub fn update(&mut self) {
+    pub fn update(&mut self, content: (f32, f32, f32, f32)) {
         unsafe {
             let parent = GetParent(self.hwnd);
             if parent == 0 {
                 return;
             }
-            let mut client = [0i32; 4];
+            let mut client = RECT { left: 0, top: 0, right: 0, bottom: 0 };
             if GetClientRect(parent, &mut client) == 0 {
                 return;
             }
-            let w = client[2] - client[0];
-            let h = client[3] - client[1];
+            let w = client.right - client.left;
+            let y = content.1.round() as i32;
+            let h = content.3.round() as i32;
             // HWND_TOP (0): above all siblings, i.e. above the pane.
-            let pos_ok = SetWindowPos(self.hwnd, 0, 0, 0, w, h, SWP_NOACTIVATE);
-            // Region: whole rect minus interior inset by the band = ring.
+            let pos_ok = SetWindowPos(self.hwnd, 0, 0, y, w, h.max(0), SWP_NOACTIVATE);
+            // Region: the band columns of the pane's own vertical span. The
+            // chrome strips above/below are outside the region — no overlay
+            // mode can ever compose over them.
             let band = crate::native_resize_band_px() as i32;
-            let full = CreateRectRgn(0, 0, w, h);
-            let hole = CreateRectRgn(band, band, w - band, h - band);
-            let ring = CreateRectRgn(0, 0, 0, 0);
-            CombineRgn(ring, full, hole, RGN_DIFF);
-            let region_ok = SetWindowRgn(self.hwnd, ring, 0);
+            let rgn = if w > 0 && h > 0 {
+                let left = CreateRectRgn(0, 0, band, h);
+                let right = CreateRectRgn(w - band, 0, w, h);
+                let rgn = CreateRectRgn(0, 0, 0, 0);
+                CombineRgn(rgn, left, right, RGN_OR);
+                DeleteObject(left);
+                DeleteObject(right);
+                rgn
+            } else {
+                CreateRectRgn(0, 0, 0, 0)
+            };
+            let region_ok = SetWindowRgn(self.hwnd, rgn, 0);
             // Fail loud: a failed track means dead edges and no visible
             // signal — better one line per anomaly than silence.
             if pos_ok == 0 || region_ok == 0 {
@@ -301,9 +403,16 @@ impl PaneEdgeOverlay {
                     "[pane-overlay] update FAILED pos_ok={pos_ok} region_ok={region_ok} client={w}x{h}"
                 );
             }
-            DeleteObject(full);
-            DeleteObject(hole);
-            // ring is owned by the window now (SetWindowRgn takes ownership).
+            // rgn is owned by the window now (SetWindowRgn takes ownership).
+        }
+    }
+}
+
+impl Drop for PaneEdgeOverlay {
+    fn drop(&mut self) {
+        unsafe {
+            DestroyWindow(self.hwnd);
+            DeleteObject(self.brush);
         }
     }
 }
