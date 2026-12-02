@@ -1,0 +1,8 @@
+[package]
+name = "nui-anim"
+version = "0.1.0"
+edition = "2021"
+description = "NUI Rust — zero-dependency animation engine: push-ticking timelines, typed channels, ease catalog and lifecycle events."
+publish = false
+
+[dependencies]

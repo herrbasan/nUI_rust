@@ -1,5 +1,9 @@
 # Handover — migrate nui-demo onto nui_shell::app_window + Chrome
 
+> **Status: COMPLETE (2026-12-02).**
+> - Phase A + Phase B option A landed in `f27319f` (`PrimaryReveal`, `create_primary`, `WindowEvent::Focused`, `surface_colors`).
+> - Phase C landed: `ChromeSpec::actions: Vec<ChromeAction>` + `ChromeFrame::action_clicked` + title clipping in `nui_shell::chrome`; `nui-demo`'s hand-drawn header and drag-zone check collapsed into real `Chrome` (menu · title · inspector/settings actions · theme toggle · min/max/close). Menu bar (`ui.menu_bar`) and FPS badge (status dialog) were never in the header, so no menu-items/badge Chrome API was needed.
+
 Goal: nui-demo stops hand-rolling its primary window and becomes the second
 consumer of the app-window/Chrome consolidation (n000b is the first). This
 also delivers the focus shades and theme toggle to the demo for free.

@@ -187,12 +187,6 @@ pub fn lerp_color(a: Color, b: Color, t: f32) -> Color {
     )
 }
 
-#[inline]
-pub fn ease_out_cubic(t: f32) -> f32 {
-    let t = t.clamp(0.0, 1.0);
-    1.0 - (1.0 - t).powi(3)
-}
-
 /// Scale a colour's alpha channel. Used for every popup/dialog fade: `lerp_color`
 /// moves the RGB channels too, which is wrong when only the *opacity* should change.
 #[inline]
@@ -200,25 +194,25 @@ pub fn scale_alpha(c: Color, factor: f32) -> Color {
     (c.0, c.1, c.2, (c.3 as f32 * factor.clamp(0.0, 1.0)).round() as u8)
 }
 
-/// Snappy deceleration curve matching `nui-theme.css` `cubic-bezier(0.1, 0.9, 0.2, 1.0)`:
-/// fast initial velocity with a smooth, zero-overshoot settle.
-#[inline]
-pub fn ease_out_snappy(t: f32) -> f32 {
-    let t = t.clamp(0.0, 1.0);
-    1.0 - (1.0 - t).powi(4)
-}
+/// The animated properties `nui`'s widgets declare on `nui_anim` channels.
+///
+/// A widget's `id` is the `ObjectId`; the property lives here, so no call site
+/// has to invent a key in a shared XOR space.
+pub mod anim_props {
+    use crate::anim::Prop;
 
-/// Strong symmetric ease-in-out S-curve (quartic `easeInOut`):
-/// crisp acceleration into a fast middle and smooth settle at both ends,
-/// identical in both forward (`0 -> 1`) and reverse (`1 -> 0`) directions.
-#[inline]
-pub fn ease_in_out_strong(t: f32) -> f32 {
-    let t = t.clamp(0.0, 1.0);
-    if t < 0.5 {
-        8.0 * t * t * t * t
-    } else {
-        1.0 - (-2.0 * t + 2.0).powi(4) * 0.5
-    }
+    pub const HOVER: Prop<f32> = Prop::new(1);
+    pub const SELECTED: Prop<f32> = Prop::new(2);
+    pub const TAB_X: Prop<f32> = Prop::new(3);
+    pub const TAB_W: Prop<f32> = Prop::new(4);
+    pub const FLASH: Prop<f32> = Prop::new(5);
+    pub const CHECK_BOX: Prop<f32> = Prop::new(6);
+    pub const CHECK_MARK: Prop<f32> = Prop::new(7);
+    pub const SWITCH: Prop<f32> = Prop::new(8);
+    pub const OPEN: Prop<f32> = Prop::new(9);
+    pub const CHEVRON: Prop<f32> = Prop::new(10);
+    pub const EXPANDED: Prop<f32> = Prop::new(11);
+    pub const ACTIVE: Prop<f32> = Prop::new(12);
 }
 
 /// Exact nui_wc2 v3.0.0 "slate" theme tokens (NUI/css/nui-theme.css)
@@ -756,12 +750,12 @@ pub struct UiState {
     pub hovered_file_at: Option<std::time::Instant>,
     pub dropped_files: Vec<std::path::PathBuf>,
 
-    // Frame clock: `dt` (seconds) is measured in `begin_frame` and every widget
-    // transition advances from it, so the whole UI animates in lockstep and the
-    // host can idle the repaint loop as soon as `animating` goes false.
-    pub anim_values: Vec<(u32, f32)>,
-    pub f32_anims: Vec<(u32, f32, f32, f32)>,
-    pub flash_values: Vec<(u32, f32)>,
+    // Frame clock: `dt` (seconds) is the *effective* delta the animation engine
+    // advanced by this frame, so legacy consumers share the engine's clock. The
+    // engine owns lag smoothing; the host can idle the repaint loop as soon as
+    // `is_animating()` goes false.
+    pub anim: crate::anim::AnimEngine,
+    pub anim_events: Vec<crate::anim::AnimEvent>,
     pub animating: bool,
     pub dt: f32,
     last_frame_time: Option<std::time::Instant>,
@@ -824,9 +818,8 @@ impl UiState {
             hovered_file: None,
             hovered_file_at: None,
             dropped_files: Vec::new(),
-            anim_values: Vec::new(),
-            f32_anims: Vec::new(),
-            flash_values: Vec::new(),
+            anim: crate::anim::AnimEngine::new(),
+            anim_events: Vec::new(),
             animating: false,
             dt: 1.0 / 60.0,
             last_frame_time: None,
@@ -865,11 +858,15 @@ impl UiState {
         self.focus_order.clear();
         self.inside_popup = false;
         let now = std::time::Instant::now();
-        self.dt = match self.last_frame_time {
-            Some(prev) => now.duration_since(prev).as_secs_f32().clamp(0.001, 0.05),
+        // Raw elapsed time — no clamp. `nui-anim` owns lag smoothing (a frame over
+        // 0.5 s advances by 1/60 s), which a clamp here would make unreachable.
+        let raw_dt = match self.last_frame_time {
+            Some(prev) => now.duration_since(prev).as_secs_f32(),
             None => 1.0 / 60.0,
         };
         self.last_frame_time = Some(now);
+        self.dt = self.anim.tick(raw_dt);
+        self.anim_events.clear();
         self.animating = false;
     }
 
@@ -910,6 +907,9 @@ impl UiState {
                     self.open_popup_id = None;
                     self.popup_rect = None;
                     self.active_submenu = None;
+                    // Popup already drew as open this frame; request the next frame
+                    // immediately so its close fade starts without waiting for mouse-up.
+                    self.animating = true;
                 }
             }
         }
@@ -923,6 +923,8 @@ impl UiState {
         self.wheel_y = 0.0;
         self.typed_chars.clear();
         self.key_cmds.clear();
+        // One drain point per frame: the engine's lifecycle events become the host's.
+        self.anim_events.extend(self.anim.drain_events());
     }
 
     #[inline]
@@ -971,92 +973,17 @@ impl UiState {
         }
     }
 
-    /// `true` while at least one widget transition started this frame is still in flight.
+    /// `true` while at least one widget transition started this frame is still in
+    /// flight, or the engine still has work queued (tween, repeat, unreached target).
     #[inline]
     pub fn is_animating(&self) -> bool {
-        self.animating
+        self.animating || self.anim.is_active()
     }
 
-    /// Ease a boolean toward `target` over `duration_s` using a strong `easeInOut` S-curve,
-    /// returning the eased `0.0..=1.0` value. Linear progress is stepped by `dt / duration_s`
-    /// so both `false -> true` and `true -> false` take the exact `duration_s` with symmetric easing.
-    pub fn animate_bool(&mut self, key: u32, target: bool, duration_s: f32) -> f32 {
-        let target_f = if target { 1.0 } else { 0.0 };
-        let idx = match self.anim_values.iter().position(|(k, _)| *k == key) {
-            Some(i) => i,
-            None => {
-                self.anim_values.push((key, target_f));
-                return target_f;
-            }
-        };
-        let step = self.dt / duration_s.max(0.001);
-        let cur = &mut self.anim_values[idx].1;
-        if target {
-            *cur = (*cur + step).min(1.0);
-        } else {
-            *cur = (*cur - step).max(0.0);
-        }
-        if (*cur - target_f).abs() > 1e-4 {
-            self.animating = true;
-        }
-        ease_in_out_strong(*cur)
-    }
-
-    /// Interpolate a continuous `f32` toward `target` over `duration_s` using `ease_in_out_strong`.
-    /// Whenever `target` changes, the transition retargets smoothly from its current eased value.
-    pub fn animate_f32(&mut self, key: u32, target: f32, duration_s: f32) -> f32 {
-        let idx = match self.f32_anims.iter().position(|(k, _, _, _)| *k == key) {
-            Some(i) => i,
-            None => {
-                self.f32_anims.push((key, target, target, 1.0));
-                return target;
-            }
-        };
-        let (_, start, prev_target, t) = self.f32_anims[idx];
-        let cur_val = lerp_f32(start, prev_target, ease_in_out_strong(t));
-        if (target - prev_target).abs() > 0.5 {
-            self.f32_anims[idx] = (key, cur_val, target, 0.0);
-        }
-        let step = self.dt / duration_s.max(0.001);
-        let entry = &mut self.f32_anims[idx];
-        entry.3 = (entry.3 + step).min(1.0);
-        if entry.3 < 1.0 {
-            self.animating = true;
-            lerp_f32(entry.1, entry.2, ease_in_out_strong(entry.3))
-        } else {
-            entry.1 = entry.2;
-            entry.2
-        }
-    }
-
-    /// Snappy `0.10s` press/click flash (`1.0` while held or on the click frame, then 100ms fade-out).
-    pub fn flash_alpha(&mut self, id: u32, held: bool, clicked: bool) -> f32 {
-        if held || clicked {
-            let idx = match self.flash_values.iter().position(|(k, _)| *k == id) {
-                Some(i) => i,
-                None => {
-                    self.flash_values.push((id, 1.0));
-                    self.animating = true;
-                    return 1.0;
-                }
-            };
-            self.flash_values[idx].1 = 1.0;
-            self.animating = true;
-            return 1.0;
-        }
-        let dt = self.dt;
-        let idx = match self.flash_values.iter().position(|(k, _)| *k == id) {
-            Some(i) => i,
-            None => return 0.0,
-        };
-        if self.flash_values[idx].1 <= 0.0 {
-            return 0.0;
-        }
-        self.flash_values[idx].1 = (self.flash_values[idx].1 - dt / 0.10).max(0.0);
-        if self.flash_values[idx].1 > 0.001 {
-            self.animating = true;
-        }
-        ease_out_cubic(self.flash_values[idx].1)
+    /// Take the animation lifecycle events queued since the last drain.
+    #[inline]
+    pub fn drain_anim_events(&mut self) -> std::vec::Drain<'_, crate::anim::AnimEvent> {
+        self.anim_events.drain(..)
     }
 }
 
@@ -1091,6 +1018,111 @@ impl<'a> Ui<'a> {
             viewport: (0.0, 0.0),
             layout_stack: Vec::new(),
         }
+    }
+
+    // ------------------------------------------------------------ animation API
+
+    /// Intern the typed channel for `(id, prop)` — the retained form of the
+    /// declarative widget path, for callers that animate a property themselves.
+    pub fn anim_channel<T: crate::anim::Animatable>(
+        &mut self,
+        id: u32,
+        prop: crate::anim::Prop<T>,
+    ) -> crate::anim::Channel<T> {
+        self.state.anim.channel(crate::anim::ObjectId(id), prop)
+    }
+
+    /// Write a value immediately, killing any tween driving the channel.
+    pub fn anim_set<T: crate::anim::Animatable>(&mut self, ch: crate::anim::Channel<T>, v: T) {
+        self.state.anim.set(ch, v);
+    }
+
+    /// Reconcile the channel towards `to` over `dur` seconds with `ease`.
+    pub fn anim_toward<T: crate::anim::Animatable>(
+        &mut self,
+        ch: crate::anim::Channel<T>,
+        to: T,
+        dur: f32,
+        ease: crate::anim::Ease,
+    ) {
+        self.state.anim.toward(ch, to, dur, ease);
+    }
+
+    /// The channel's current value, by value (`AnimValue` is `Copy`).
+    pub fn anim_value<T: crate::anim::Animatable>(
+        &self,
+        ch: crate::anim::Channel<T>,
+    ) -> Option<T> {
+        self.state.anim.value(ch)
+    }
+
+    /// Push a scene group (opacity multiplier + offset) for the remainder of the
+    /// dynamic draw pass.
+    pub fn push_group(&mut self, g: crate::render::GroupState) {
+        self.scene.push_group(g);
+    }
+
+    /// Pop the innermost scene group.
+    pub fn pop_group(&mut self) {
+        self.scene.pop_group();
+    }
+
+    /// Declarative `f32` transition for a widget property: intern, retarget, read.
+    ///
+    /// Default UI curve: `power4` (Quint) in-out — controls that stay
+    /// on-screen for the whole transition (hover, tabs, switches, checks,
+    /// radios, selected/active, link-list expand).
+    fn props_toward(&mut self, id: u32, prop: crate::anim::Prop<f32>, target: f32, dur: f32) -> f32 {
+        self.props_toward_eased(id, prop, target, dur, crate::anim::Ease::power4().in_out())
+    }
+
+    /// [`Ui::props_toward`] with an explicit curve.
+    fn props_toward_eased(
+        &mut self,
+        id: u32,
+        prop: crate::anim::Prop<f32>,
+        target: f32,
+        dur: f32,
+        ease: crate::anim::Ease,
+    ) -> f32 {
+        let ch = self.anim_channel(id, prop);
+        self.anim_toward(ch, target, dur, ease);
+        self.anim_value(ch).unwrap_or(target)
+    }
+
+    /// Boolean sugar over [`Ui::props_toward`].
+    fn props_bool(&mut self, id: u32, prop: crate::anim::Prop<f32>, on: bool, dur: f32) -> f32 {
+        self.props_toward(id, prop, if on { 1.0 } else { 0.0 }, dur)
+    }
+
+    /// Overlay fade: entering uses `power4.out` (decelerating reveal), leaving
+    /// uses `power2.ease_in` over a shorter close duration (`power4.in` holds
+    /// near 1.0 for too long before dropping).
+    fn props_fade(&mut self, id: u32, prop: crate::anim::Prop<f32>, open: bool, open_dur: f32) -> f32 {
+        let (ease, dur) = if open {
+            (crate::anim::Ease::power4().out(), open_dur)
+        } else {
+            (crate::anim::Ease::power2().ease_in(), (open_dur * 0.65).min(0.22))
+        };
+        self.props_toward_eased(id, prop, if open { 1.0 } else { 0.0 }, dur, ease)
+    }
+
+    /// Press flash: snaps to `1.0` while held and on the click frame, then fades
+    /// out over `0.10 s`. A plain `toward` would fade the press *in* and drop the
+    /// single-frame `clicked` case.
+    fn props_flash(&mut self, id: u32, held: bool, clicked: bool) -> f32 {
+        let ch = self.anim_channel(id, anim_props::FLASH);
+        if held {
+            self.anim_set(ch, 1.0);
+        } else if clicked {
+            // Snap for this frame's render, then schedule the fade so
+            // `is_active()` is true on the release frame and the host ticks on.
+            self.anim_set(ch, 1.0);
+            self.anim_toward(ch, 0.0, 0.10, crate::anim::Ease::power3().out());
+        } else {
+            self.anim_toward(ch, 0.0, 0.10, crate::anim::Ease::power3().out());
+        }
+        self.anim_value(ch).unwrap_or(0.0)
     }
 
     /// Draw single-line text clipped to `max_w`, truncating with `"…"` if it exceeds
@@ -1217,12 +1249,8 @@ impl<'a> Ui<'a> {
             }
 
             let is_selected = *active == i;
-            let sel_t = self
-                .state
-                .animate_bool(id ^ 0x3400_0000, is_selected, 0.30);
-            let hov_t = self
-                .state
-                .animate_bool(id ^ 0x3300_0000, hovered && !is_selected, 0.15);
+            let sel_t = self.props_bool(id, anim_props::SELECTED, is_selected, 0.30);
+            let hov_t = self.props_bool(id, anim_props::HOVER, hovered && !is_selected, 0.15);
             if hov_t > 0.01 {
                 self.scene.rounded_rect(
                     tab_r.x,
@@ -1278,9 +1306,9 @@ impl<'a> Ui<'a> {
         }
         self.scene.pop_clip();
 
-        // One animated 2px indicator that slides/morphs between tabs over 0.30s with strong easeInOut.
-        let ind_x = self.state.animate_f32(base_id ^ 0x3100_0000, sel_x, 0.30);
-        let ind_w = self.state.animate_f32(base_id ^ 0x3200_0000, sel_w, 0.30);
+        // One animated 2px indicator that slides/morphs between tabs over 0.30s.
+        let ind_x = self.props_toward(base_id, anim_props::TAB_X, sel_x, 0.30);
+        let ind_w = self.props_toward(base_id, anim_props::TAB_W, sel_w, 0.30);
         if ind_w > 0.5 {
             self.scene
                 .rect(ind_x.round(), r.y + r.h - 2.0, ind_w.round(), 2.0, t.highlight);
@@ -1313,7 +1341,7 @@ impl<'a> Ui<'a> {
         let active = self.state.active_id == Some(id);
         let clicked = hovered && self.state.mouse_released && active;
         let rad = t.radius2();
-        let hov_t = self.state.animate_bool(id ^ 0x1100_0000, hovered, 0.15);
+        let hov_t = self.props_bool(id, anim_props::HOVER, hovered, 0.15);
 
         let (bg, border, border_w, fg) = match variant {
             ButtonVariant::Primary => (
@@ -1369,10 +1397,8 @@ impl<'a> Ui<'a> {
                 .rounded_rect(r.x, r.y, r.w, r.h, rad, bg, border, border_w);
         }
 
-        // Press/click flash: full-strength while held, then a 0.50s fade-out.
-        let flash = self
-            .state
-            .flash_alpha(id, active && self.state.mouse_down, clicked);
+        // Press/click flash: full-strength while held, then a 0.10s fade-out.
+        let flash = self.props_flash(id, active && self.state.mouse_down, clicked);
         if flash > 0.01 {
             self.scene.rounded_rect(
                 r.x,
@@ -1482,7 +1508,7 @@ impl<'a> Ui<'a> {
             }
 
             let is_active = *selected == i;
-            let hov_t = self.state.animate_bool(id ^ 0x1300_0000, hovered, 0.15);
+            let hov_t = self.props_bool(id, anim_props::HOVER, hovered, 0.15);
             if is_active {
                 self.scene.rounded_rect(
                     sr.x,
@@ -1517,7 +1543,7 @@ impl<'a> Ui<'a> {
             }
 
             let active = self.state.active_id == Some(id);
-            let flash = self.state.flash_alpha(
+            let flash = self.props_flash(
                 id,
                 active && self.state.mouse_down,
                 hovered && self.state.mouse_released && active,
@@ -1581,9 +1607,9 @@ impl<'a> Ui<'a> {
         let cy = r.y + r.h * 0.5;
         let by = (cy - box_sz * 0.5).round();
         // Box fill/border colour settles over 0.25s; the tick itself pops in over 0.12s.
-        let box_t = self.state.animate_bool(id ^ 0x5100_0000, *checked, 0.25);
-        let chk_t = self.state.animate_bool(id ^ 0x5300_0000, *checked, 0.12);
-        let hov_t = self.state.animate_bool(id ^ 0x5200_0000, hovered, 0.15);
+        let box_t = self.props_bool(id, anim_props::CHECK_BOX, *checked, 0.25);
+        let chk_t = self.props_bool(id, anim_props::CHECK_MARK, *checked, 0.12);
+        let hov_t = self.props_bool(id, anim_props::HOVER, hovered, 0.15);
         let bg = lerp_color(t.base, t.highlight, box_t);
         let border_col = lerp_color(lerp_color(t.shade4, t.highlight, hov_t), t.highlight, box_t);
         self.scene
@@ -1638,8 +1664,8 @@ impl<'a> Ui<'a> {
 
         let cy = r.y + r.h * 0.5;
         let sy = (cy - sw_h * 0.5).round();
-        let on_t = self.state.animate_bool(id ^ 0x4100_0000, *on, 0.30);
-        let hov_t = self.state.animate_bool(id ^ 0x4200_0000, hovered, 0.15);
+        let on_t = self.props_bool(id, anim_props::SWITCH, *on, 0.30);
+        let hov_t = self.props_bool(id, anim_props::HOVER, hovered, 0.15);
         let track_col = lerp_color(lerp_color(t.shade4, t.shade5, hov_t), t.highlight, on_t);
         self.scene.rounded_rect(
             r.x.round(),
@@ -1721,8 +1747,8 @@ impl<'a> Ui<'a> {
         let cy = r.y + r.h * 0.5;
         let rx = r.x.round();
         let ry = (cy - d * 0.5).round();
-        let sel_t = self.state.animate_bool(id ^ 0x6100_0000, selected, 0.25);
-        let hov_t = self.state.animate_bool(id ^ 0x6200_0000, hovered, 0.15);
+        let sel_t = self.props_bool(id, anim_props::SELECTED, selected, 0.25);
+        let hov_t = self.props_bool(id, anim_props::HOVER, hovered, 0.15);
         let border_col = lerp_color(t.shade4, t.highlight, hov_t.max(sel_t));
         self.scene
             .rounded_rect(rx, ry, d, d, d * 0.5, t.base, border_col, 2.0);
@@ -2380,14 +2406,17 @@ impl<'a> Ui<'a> {
         }
 
         let is_open = self.state.open_popup_id == Some(id);
-        // One call, one advance: `animate_bool` steps its value by `dt`, so asking twice
-        // in a frame would move the transition at double speed.
-        let hov_t = self
-            .state
-            .animate_bool(id ^ 0x1200_0000, hovered || is_open, 0.15);
-        let open_t = self.state.animate_bool(id ^ 0x2200_0000, is_open, 0.30);
+        let hov_t = self.props_bool(id, anim_props::HOVER, hovered || is_open, 0.15);
+        let open_t = self.props_fade(id, anim_props::OPEN, is_open, 0.30);
         // `nui-select.is-open .nui-select-arrow { transform: rotate(180deg); }`
-        let chev_t = self.state.animate_bool(id ^ 0x2300_0000, is_open, 0.30);
+        // The chevron never leaves the trigger, so it uses the on-screen curve.
+        let chev_t = self.props_toward_eased(
+            id,
+            anim_props::CHEVRON,
+            if is_open { 1.0 } else { 0.0 },
+            if is_open { 0.30 } else { 0.20 },
+            crate::anim::Ease::power4().in_out(),
+        );
         let rest_bg = if t.dark { t.shade3 } else { t.base };
         let hov_bg = if t.dark { t.shade4 } else { t.shade2 };
         let bg = lerp_color(rest_bg, hov_bg, hov_t);
@@ -2403,8 +2432,8 @@ impl<'a> Ui<'a> {
             3.5,
             rgba(0, 0, 0, if t.dark { 52 } else { 16 }),
         );
-        if is_open {
-            // `border-radius: r r 0 0` via clip
+        if open_t > 0.01 {
+            // `border-radius: r r 0 0` via clip while popup is visible
             self.scene.push_clip(r.x, r.y, r.w, r.h);
             self.scene
                 .rounded_rect(r.x, r.y, r.w, r.h + rad, rad, bg, border_col, 1.0);
@@ -2475,17 +2504,10 @@ impl<'a> Ui<'a> {
             if is_open {
                 self.state.popup_rect = Some(pop_r);
             }
-            let anim_h = (view_h * (0.35 + 0.65 * open_t)).round().max(1.0);
-            let view_r = if opens_above {
-                Rect::new(
-                    pop_r.x,
-                    pop_r.y + view_h - anim_h,
-                    pop_r.w,
-                    anim_h,
-                )
-            } else {
-                Rect::new(pop_r.x, pop_r.y + (1.0 - open_t) * -3.0, pop_r.w, anim_h)
-            };
+            // Full-height fade + subtle vertical slide (no height mask clip that chops rows
+            // or stalls at a fractional minimum height).
+            let slide_y = (1.0 - open_t) * if opens_above { 4.0 } else { -4.0 };
+            let view_r = Rect::new(pop_r.x, pop_r.y + slide_y, pop_r.w, view_h);
 
             let max_scroll = (content_h - view_h).max(0.0);
             let scroll_id = id ^ 0x2400_0000;
@@ -2519,8 +2541,8 @@ impl<'a> Ui<'a> {
                 (pop_r.w - 2.0).max(10.0)
             };
             let track_rect = Rect::new(
-                pop_r.x + pop_r.w - 1.0 - sb_w - sb_pad,
-                pop_r.y + 1.0 + sb_pad,
+                view_r.x + view_r.w - 1.0 - sb_w - sb_pad,
+                view_r.y + 1.0 + sb_pad,
                 sb_w,
                 (view_h - 2.0 - sb_pad * 2.0).max(10.0),
             );
@@ -2610,31 +2632,29 @@ impl<'a> Ui<'a> {
             );
 
             self.scene.push_clip(
-                pop_r.x + 1.0,
+                view_r.x + 1.0,
                 view_r.y + 1.0,
                 viewport_w,
                 (view_r.h - 2.0).max(1.0),
             );
-            let content_y = pop_r.y + 1.0;
+            let content_y = view_r.y + 1.0;
             for (i, &opt) in options.iter().enumerate() {
                 let opt_r = Rect::new(
-                    pop_r.x + 1.0,
+                    view_r.x + 1.0,
                     content_y + i as f32 * row_h - scroll_y,
                     viewport_w,
                     row_h,
                 );
                 let opt_visible = opt_r.y + opt_r.h > content_y
-                    && opt_r.y < content_y + view_h - 2.0
-                    && opt_r.y + opt_r.h > view_r.y
-                    && opt_r.y < view_r.y + view_r.h;
+                    && opt_r.y < content_y + view_h - 2.0;
                 if !opt_visible {
                     continue;
                 }
                 let opt_hov = is_open
                     && self.state.cursor.0 >= opt_r.x
                     && self.state.cursor.0 < opt_r.x + opt_r.w
-                    && self.state.cursor.1 >= content_y.max(view_r.y + 1.0)
-                    && self.state.cursor.1 < (content_y + view_h - 2.0).min(view_r.y + view_r.h - 1.0)
+                    && self.state.cursor.1 >= content_y
+                    && self.state.cursor.1 < content_y + view_h - 2.0
                     && opt_r.contains(self.state.cursor.0, self.state.cursor.1);
                 let is_sel = *selected == i;
 
@@ -2646,6 +2666,7 @@ impl<'a> Ui<'a> {
                         self.state.mouse_pressed = false;
                         self.state.open_popup_id = None;
                         self.state.popup_rect = None;
+                        self.state.animating = true;
                         changed = true;
                     }
                 }
@@ -2723,7 +2744,7 @@ impl<'a> Ui<'a> {
                     track_rect.w,
                     track_rect.h,
                     sb_w * 0.5,
-                    t.shade1,
+                    scale_alpha(t.shade1, open_t),
                     (0, 0, 0, 0),
                     0.0,
                 );
@@ -3388,7 +3409,7 @@ impl<'a> Ui<'a> {
             }
         }
 
-        let open_t = self.state.animate_bool(menu_id ^ 0x9500_0000, live, 0.25);
+        let open_t = self.props_fade(menu_id, anim_props::OPEN, live, 0.25);
         if !live && open_t <= 0.01 {
             if self.state.active_submenu.map(|(m, _)| m) == Some(menu_id) {
                 self.state.active_submenu = None;
@@ -3528,6 +3549,7 @@ impl<'a> Ui<'a> {
                             self.state.open_popup_id = None;
                             self.state.active_submenu = None;
                             self.state.mouse_pressed = false;
+                            self.state.animating = true;
                         }
                     }
                     if hovered {
@@ -3736,7 +3758,7 @@ impl<'a> Ui<'a> {
             }
 
             let is_open = self.state.open_popup_id == Some(menu_id);
-            let hov_t = self.state.animate_bool(menu_id ^ 0x9100_0000, hovered, 0.15);
+            let hov_t = self.props_bool(menu_id, anim_props::HOVER, hovered, 0.15);
             if is_open {
                 // `nui-menu.css`: the open item fills the full bar height (minus the
                 // 1px bottom rule) with a square accent block, not a floating pill.
@@ -3855,9 +3877,9 @@ impl<'a> Ui<'a> {
                     ..
                 } => {
                     h += hdr_h;
-                    let a = self.state.animate_bool(*id ^ 0x7100_0000, *expanded, 0.30);
+                    let a = self.props_bool(*id, anim_props::EXPANDED, *expanded, 0.30);
                     let kids_h = self.link_list_measure(items, anims);
-                    anims.push((*id ^ 0x7100_0000, a, kids_h));
+                    anims.push((*id, a, kids_h));
                     h += kids_h * a;
                 }
             }
@@ -3946,10 +3968,9 @@ impl<'a> Ui<'a> {
                         }
                     }
 
-                    let hov_t = self
-                        .state
-                        .animate_bool(id ^ 0x7200_0000, hovered && !is_active, 0.15);
-                    let act_t = self.state.animate_bool(id ^ 0x7300_0000, is_active, 0.15);
+                    let hov_t =
+                        self.props_bool(id, anim_props::HOVER, hovered && !is_active, 0.15);
+                    let act_t = self.props_bool(id, anim_props::ACTIVE, is_active, 0.15);
                     // `nui-theme.css:736` / `:741` — hover and active are distinct
                     // flat fills, not a single shade ramp.
                     let hov_bg = if t.dark { rgb(55, 55, 55) } else { rgb(240, 240, 240) };
@@ -4066,7 +4087,7 @@ impl<'a> Ui<'a> {
                     // identical in the layout and the paint pass; the caret reads it here.
                     let (a, kids_h) = anims
                         .iter()
-                        .find(|(k, _, _)| *k == (*id ^ 0x7100_0000))
+                        .find(|(k, _, _)| *k == *id)
                         .map(|(_, a, h)| (*a, *h))
                         .unwrap_or((if *expanded { 1.0 } else { 0.0 }, 0.0));
                     let hovered = self.state.can_hover(gid, hdr_r);
@@ -4178,7 +4199,7 @@ impl<'a> Ui<'a> {
         body_fn: impl FnOnce(&mut Self, Rect),
     ) {
         let t = self.theme;
-        let open_t = self.state.animate_bool(id ^ 0x8100_0000, *open, 0.30);
+        let open_t = self.props_fade(id, anim_props::OPEN, *open, 0.30);
         if !*open && open_t <= 0.01 {
             if self.state.modal_id == Some(id) {
                 self.state.modal_id = None;
@@ -4198,6 +4219,7 @@ impl<'a> Ui<'a> {
             if self.state.key_cmds.contains(&KeyCmd::Escape) && self.state.open_popup_id.is_none() {
                 *open = false;
                 self.state.modal_id = None;
+                self.state.animating = true;
             }
         }
         // Everything from here on is drawn inside the modal, so its controls stay
@@ -4479,5 +4501,92 @@ mod tests {
         let popup = ui.state.popup_rect.expect("popup must open");
         assert!(popup.y >= 0.0);
         assert!(popup.y + popup.h <= trigger.y);
+    }
+
+    // ---------------------------------------------------------------- animation
+
+    fn hover_value(ui: &mut Ui<'_>, id: u32) -> f32 {
+        let ch = ui.anim_channel(id, anim_props::HOVER);
+        ui.anim_value(ch).unwrap_or(-1.0)
+    }
+
+    #[test]
+    fn anim_events_hand_off_at_frame_boundaries() {
+        let mut st = UiState::new();
+        st.begin_frame();
+        let ch = st
+            .anim
+            .channel(crate::anim::ObjectId(42), crate::anim::Prop::<f32>::new(1));
+        st.anim.toward(ch, 1.0, 0.10, crate::anim::Ease::linear()); // first sight: snaps
+        st.anim.toward(ch, 0.0, 0.10, crate::anim::Ease::linear()); // starts a tween
+        assert!(st.anim_events.is_empty(), "events only exist after a tick");
+        st.end_frame();
+        assert!(st.anim_events.is_empty());
+
+        st.begin_frame(); // tick: the tween starts
+        st.end_frame();
+        assert!(st
+            .anim_events
+            .iter()
+            .any(|e| matches!(e, crate::anim::AnimEvent::Started { .. })));
+
+        st.begin_frame();
+        assert!(st.anim_events.is_empty(), "begin_frame clears the host queue");
+    }
+
+    #[test]
+    fn widget_hover_transition_is_push_ticked_and_settles() {
+        let mut ui = test_ui();
+        let id = 7;
+        let r = Rect::new(0.0, 0.0, 120.0, 40.0);
+
+        ui.state.cursor = (-500.0, -500.0);
+        ui.state.begin_frame();
+        ui.button(id, r, "OK", "", ButtonVariant::Primary);
+        ui.state.end_frame();
+        assert_eq!(hover_value(&mut ui, id), 0.0);
+        assert!(!ui.state.is_animating());
+
+        // Hover begins: the tween is created but has not ticked on this frame.
+        ui.state.cursor = (60.0, 20.0);
+        ui.state.begin_frame();
+        ui.button(id, r, "OK", "", ButtonVariant::Primary);
+        assert_eq!(hover_value(&mut ui, id), 0.0);
+        assert!(ui.state.is_animating());
+        ui.state.end_frame();
+
+        ui.state.anim.tick(0.05);
+        let mid = hover_value(&mut ui, id);
+        assert!(mid > 0.0 && mid < 1.0, "mid = {mid}");
+
+        ui.state.anim.tick(0.10);
+        ui.state.begin_frame();
+        ui.button(id, r, "OK", "", ButtonVariant::Primary);
+        ui.state.end_frame();
+        assert_eq!(hover_value(&mut ui, id), 1.0);
+        assert!(!ui.state.is_animating());
+    }
+
+    #[test]
+    fn press_flash_snaps_and_fades_in_010s() {
+        let mut ui = test_ui();
+        let id = 9;
+
+        assert_eq!(ui.props_flash(id, false, false), 0.0);
+        assert!(!ui.state.is_animating());
+
+        assert_eq!(ui.props_flash(id, true, false), 1.0);
+        assert!(!ui.state.is_animating(), "a held frame needs no ticking");
+
+        assert_eq!(ui.props_flash(id, false, true), 1.0);
+        assert!(ui.state.is_animating());
+
+        ui.state.anim.tick(0.05);
+        let mid = ui.props_flash(id, false, false);
+        assert!(mid > 0.0 && mid < 1.0, "mid = {mid}");
+
+        ui.state.anim.tick(0.05);
+        assert_eq!(ui.props_flash(id, false, false), 0.0);
+        assert!(!ui.state.is_animating());
     }
 }

@@ -23,9 +23,15 @@ use nui::{
     ICON_SEARCH, ICON_SETTINGS, ICON_SHUFFLE, ICON_TUNE, ICON_VOLUME,
 };
 use nui_shell::{
-    create_primary, ghost_icon, AppWindowSpec, Chrome, ChromeSpec, PrimaryReveal, WindowManager,
-    WindowSpec,
+    create_primary, AppWindowSpec, Chrome, ChromeAction, ChromeSpec, FramePacing, FrameTicker,
+    PrimaryReveal, WindowManager, WindowSpec,
 };
+
+/// Ticker wake, delivered through the winit user-event queue.
+#[derive(Debug, Clone, Copy)]
+enum DemoEvent {
+    VsyncTick,
+}
 
 /// Secondary window spec — the live `UiState` inspector.
 static INSPECTOR_SPEC: WindowSpec = WindowSpec {
@@ -38,10 +44,9 @@ static INSPECTOR_SPEC: WindowSpec = WindowSpec {
     undecorated: true,
 };
 
-/// Primary window + chrome spec. The demo's custom header (web playground
-/// parity: menu bar, zoom menu, FPS badge) is richer than `ChromeSpec`, so
-/// the chrome part draws nothing — it carries focus state + geometry until
-/// the header migrates into the framework's chrome.
+/// Primary window + chrome spec. The demo leans on the framework chrome for
+/// the header (menu · title · caption · theme) and adds its own action
+/// buttons on top; the menu bar, sidebar and tab shell stay demo-owned.
 fn primary_spec(backend: BackendKind) -> AppWindowSpec {
     AppWindowSpec {
         window: WindowSpec {
@@ -54,16 +59,45 @@ fn primary_spec(backend: BackendKind) -> AppWindowSpec {
             undecorated: true,
         },
         chrome: ChromeSpec {
-            menu: false,
-            minimize: false,
-            maximize: false,
-            close: false,
+            menu: true,
+            title: Some("NUI Playground".to_string()),
+            minimize: true,
+            maximize: true,
+            close: true,
             sidebar: false,
             status: false,
+            full_bleed_pane: true,
+            theme_toggle: true,
+            actions: vec![
+                ChromeAction {
+                    id: HEADER_ID_SETTINGS,
+                    icon: ICON_SETTINGS,
+                    active: false,
+                },
+                ChromeAction {
+                    id: HEADER_ID_INSPECTOR,
+                    icon: ICON_TUNE,
+                    active: false,
+                },
+            ],
             ..ChromeSpec::default()
         },
         backend,
     }
+}
+
+const HEADER_ID_SETTINGS: u32 = 98;
+const HEADER_ID_INSPECTOR: u32 = 91;
+
+/// Sidebar collapse channel: `ObjectId(8800)` + this property.
+const PROP_SIDEBAR_OPEN: nui::anim::Prop<f32> = nui::anim::Prop::new(1);
+
+/// Deferred caption request — Win32 min/max must be applied from
+/// `about_to_wait`, never inside a paint pass.
+#[derive(Clone, Copy, Debug)]
+enum CaptionAction {
+    Minimize,
+    Maximize,
 }
 
 const DEVICES: &[&str] = &[
@@ -276,17 +310,21 @@ struct App {
     modifiers: ModifiersState,
     size: (u32, u32),
     t: f32,
-    frame_ms: u64,
+    /// Compositor-synced frame clock; owns the only background timer thread.
+    ticker: FrameTicker,
+    /// Real time of the previous tick, so `t` advances by wall-clock seconds
+    /// rather than by an assumed frame duration.
+    last_anim_tick: Instant,
     nopaint: bool,
     extra_ops: usize,
     frames: u32,
     last_fps: u32,
     fps_at: Instant,
-    next_frame: Instant,
     quitting: bool,
 
     secondary_windows: WindowManager,
     pending_window_toggles: Vec<&'static str>,
+    pending_caption: Option<CaptionAction>,
     open_window_spec: Option<&'static WindowSpec>,
 
     // Shell chrome: header · menu bar · collapsible `nui-sidebar`
@@ -298,9 +336,6 @@ struct App {
 
     // Tab + component state
     active_tab: usize,
-    // Last tab index the entrance transition was seeded for. A change re-seeds the
-    // `0x7AB0_0000` animation key so the panel replays its fade-in.
-    prev_tab: usize,
     // Tab 5 owns its controls: sharing tab 0's would couple the two playgrounds.
     anim_thumb: bool,
     anim_flash: bool,
@@ -335,6 +370,7 @@ impl App {
         prefer_backend: BackendKind,
         font_engine: FontEngine,
         dark_mode: bool,
+        ticker: FrameTicker,
     ) -> Self {
         let theme_base = if dark_mode {
             Theme::dark(1.0).base
@@ -361,17 +397,18 @@ impl App {
             modifiers: ModifiersState::empty(),
             size: (1220, 740),
             t: 0.0,
-            frame_ms: 16,
+            ticker,
+            last_anim_tick: Instant::now(),
             nopaint: false,
             extra_ops: 0,
             frames: 0,
             last_fps: 0,
             fps_at: Instant::now(),
-            next_frame: Instant::now(),
             quitting: false,
 
             secondary_windows: WindowManager::new(theme_base),
             pending_window_toggles: Vec::new(),
+            pending_caption: None,
             open_window_spec: None,
 
             sidebar_open: true,
@@ -381,7 +418,6 @@ impl App {
             last_menu_action: "None (use menu bar or right-click)".to_string(),
 
             active_tab: 0,
-            prev_tab: 0,
             anim_thumb: true,
             anim_flash: false,
             anim_check: true,
@@ -438,7 +474,7 @@ impl App {
             "diag:anim" => {
                 self.animate = !self.animate;
                 if self.animate {
-                    self.next_frame = Instant::now();
+                    self.last_anim_tick = Instant::now();
                 }
             }
             a if a.starts_with("tab:") => {
@@ -510,96 +546,37 @@ impl App {
             ui.viewport = (pw, ph);
 
             // ================================================================
-            // 1. Application header (`nui-app-header`, 3.25rem) — chrome only.
-            //    No badges, no demo buttons: the middle stays empty so it can act
-            //    as the live window drag zone.
+            // 1. Framework chrome header — menu · title · actions · caption.
+            //    The middle stays an empty drag zone.
             // ================================================================
-            let hdr_h = theme.header_height();
-            // Focus shades: the header steps a shade when the window loses
-            // keyboard focus (dark shade2→shade1 unfocused/focused ordering is
-            // chrome's surface_colors table).
-            let (hdr_bg, hdr_fg) = self.chrome.surface_colors(&theme);
-            ui.scene.rect(0.0, 0.0, pw, hdr_h, hdr_bg);
-            ui.scene.rect(0.0, hdr_h - 1.0, pw, 1.0, theme.border2);
-
-            let btn_h = (rem * 1.75).round();
-            let btn_y = (hdr_h - btn_h) * 0.5;
-
-            if ghost_icon(
-                &mut ui,
-                89,
-                Rect::new((rem * 0.6).round(), btn_y, (rem * 2.1).round(), btn_h),
-                ICON_MENU,
-                hdr_fg,
-            ) {
+            self.chrome
+                .set_action_active(HEADER_ID_SETTINGS, self.show_status_dialog);
+            self.chrome.set_action_active(
+                HEADER_ID_INSPECTOR,
+                self.secondary_windows.is_visible("inspector"),
+            );
+            let chrome_frame = self.chrome.draw(&mut ui, pw, ph, None);
+            let (_, hdr_h, _, shell_h) = chrome_frame.content;
+            let shell_y = hdr_h;
+            if chrome_frame.sidebar_toggled {
                 self.sidebar_open = !self.sidebar_open;
             }
-
-            let title_fs = theme.font_medium();
-            ui.scene
-                .push_clip(rem * 3.1, 0.0, (pw - rem * 13.0).max(0.0), hdr_h);
-            let _ = ui.scene.text(
-                ui.text_sys,
-                FontFace::Regular,
-                ui.font_engine,
-                "NUI Playground",
-                (rem * 3.1).round(),
-                (hdr_h * 0.5 + title_fs * 0.34).round(),
-                title_fs,
-                hdr_fg,
-            );
-            ui.scene.pop_clip();
-
-            // Right cluster: close · diagnostics · inspector · theme. Four identical
-            // 2rem icon buttons, matching the web Playground header exactly.
-            let icon_btn = (rem * 2.0).round();
-            let btn_gap = rem * 0.25;
-            let mut rx = pw - rem * 0.6 - icon_btn;
-            if ghost_icon(
-                &mut ui,
-                90,
-                Rect::new(rx, btn_y, icon_btn, icon_btn),
-                ICON_CLOSE,
-                hdr_fg,
-            ) {
+            if chrome_frame.close_clicked {
                 close_req = true;
             }
-
-            rx -= icon_btn + btn_gap;
-            let settings_r = Rect::new(rx, btn_y, icon_btn, icon_btn);
-            if self.show_status_dialog {
-                if ui.button(98, settings_r, "", ICON_SETTINGS, ButtonVariant::Primary) {
-                    self.show_status_dialog = !self.show_status_dialog;
-                }
-            } else if ghost_icon(&mut ui, 98, settings_r, ICON_SETTINGS, hdr_fg) {
-                self.show_status_dialog = !self.show_status_dialog;
-            }
-
-            rx -= icon_btn + btn_gap;
-            let inspector_r = Rect::new(rx, btn_y, icon_btn, icon_btn);
-            let inspector_active = self.secondary_windows.is_visible("inspector");
-            if inspector_active {
-                if ui.button(91, inspector_r, "", ICON_TUNE, ButtonVariant::Primary) {
-                    self.pending_window_toggles.push("inspector");
-                }
-            } else if ghost_icon(&mut ui, 91, inspector_r, ICON_TUNE, hdr_fg) {
-                self.pending_window_toggles.push("inspector");
-            }
-
-            rx -= icon_btn + btn_gap;
-            let th_icon = if self.dark_mode {
-                ICON_LIGHT_MODE
-            } else {
-                ICON_DARK_MODE
-            };
-            if ghost_icon(
-                &mut ui,
-                96,
-                Rect::new(rx, btn_y, icon_btn, icon_btn),
-                th_icon,
-                hdr_fg,
-            ) {
+            if chrome_frame.theme_toggled {
                 toggle_theme_req = true;
+            }
+            if chrome_frame.minimize_clicked {
+                self.pending_caption = Some(CaptionAction::Minimize);
+            }
+            if chrome_frame.maximize_clicked {
+                self.pending_caption = Some(CaptionAction::Maximize);
+            }
+            match chrome_frame.action_clicked {
+                Some(HEADER_ID_SETTINGS) => self.show_status_dialog = !self.show_status_dialog,
+                Some(HEADER_ID_INSPECTOR) => self.pending_window_toggles.push("inspector"),
+                _ => {}
             }
 
             // ================================================================
@@ -609,10 +586,16 @@ impl App {
             //    starts immediately to its right.
             // ================================================================
             let m = Length::Rem(1.0).resolve(rem).round();
-            let shell_y = hdr_h;
-            let shell_h = (ph - shell_y).max(0.0);
 
-            let side_t = ui.state.animate_bool(8800, self.sidebar_open, 0.30);
+            let side_target = if self.sidebar_open { 1.0 } else { 0.0 };
+            let side_ch = ui.anim_channel(8800, PROP_SIDEBAR_OPEN);
+            ui.anim_toward(
+                side_ch,
+                side_target,
+                0.30,
+                nui::anim::Ease::power4().in_out(),
+            );
+            let side_t = ui.anim_value(side_ch).unwrap_or(side_target);
             let side_w = ((rem * 15.0).round() * side_t).round();
 
             let menu_h = theme.menu_bar_height();
@@ -923,31 +906,7 @@ impl App {
             }
 
             let body_y = tabs_r.y + tabs_r.h + (rem * 0.6).round();
-            // Tab panel entrance (`@keyframes ani-fade-in`, nui-theme.css:4529): fade in
-            // plus a short upward slide. Re-seeding the key at 0.0 is what makes it
-            // replay — `animate_bool` snaps to the target the first time it sees a key.
-            const TAB_IN_KEY: u32 = 0x7AB0_0000;
-            if self.active_tab != self.prev_tab {
-                self.prev_tab = self.active_tab;
-                ui.state
-                    .anim_values
-                    .retain(|(k, _)| *k != TAB_IN_KEY);
-                ui.state.anim_values.push((TAB_IN_KEY, 0.0));
-            } else if !ui
-                .state
-                .anim_values
-                .iter()
-                .any(|(k, _)| *k == TAB_IN_KEY)
-            {
-                ui.state.anim_values.push((TAB_IN_KEY, 1.0));
-            }
-            let tab_in = ui.state.animate_bool(TAB_IN_KEY, true, 0.30);
-            let body = Rect::new(
-                main_x,
-                body_y + (1.0 - tab_in) * (rem * 0.35),
-                main_w,
-                (ph - body_y - m).max(80.0),
-            );
+            let body = Rect::new(main_x, body_y, main_w, (ph - body_y - m).max(80.0));
 
             match self.active_tab {
                 // ============================================================
@@ -2377,7 +2336,45 @@ impl App {
     }
 }
 
-impl ApplicationHandler for App {
+impl ApplicationHandler<DemoEvent> for App {
+    fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: DemoEvent) {
+        match event {
+            DemoEvent::VsyncTick => {
+                // The tick may race a deactivation in `about_to_wait`; a repeat
+                // is cheaper than a stale animation frame.
+                let animating = self.animate
+                    || self.ui_state.is_animating()
+                    || self.secondary_windows.any_animating()
+                    || self.capture_pending();
+                if animating {
+                    if self.animate {
+                        // Real elapsed seconds, clamped so a pause/resume never
+                        // jumps the waveform.
+                        let dt = self.last_anim_tick.elapsed().as_secs_f32().min(0.1);
+                        self.t += dt;
+                    }
+                    self.last_anim_tick = Instant::now();
+                    if self.cloaked_capture {
+                        // A hidden window is never asked to paint, so the
+                        // screenshot frames are pumped from the tick.
+                        self.pump_cloaked_capture();
+                    } else {
+                        if let Some(w) = &self.window {
+                            w.request_redraw();
+                        }
+                        self.secondary_windows.request_redraw_all();
+                    }
+                }
+                // Ack last, never first: `pending` then covers the frame work,
+                // so the ticker cannot re-queue a tick while this frame renders.
+                // That leaves winit's queue empty between frames, which is the
+                // only state in which it emits `about_to_wait` (quit check,
+                // control flow, ticker activation) instead of spinning.
+                self.ticker.ack_tick();
+            }
+        }
+    }
+
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.window.is_some() {
             return;
@@ -2437,6 +2434,7 @@ impl ApplicationHandler for App {
             WindowEvent::Resized(sz) => {
                 self.size = (sz.width, sz.height);
                 if let Some(w) = &self.window {
+                    self.chrome.state.maximized = w.is_maximized();
                     w.request_redraw();
                 }
             }
@@ -2480,9 +2478,14 @@ impl ApplicationHandler for App {
                 if let Some(w) = &self.window {
                     nui_shell::update_resize_cursor(w, self.ui_state.cursor, self.size);
                 }
-                // While the animation timer runs, `about_to_wait` already redraws;
-                // only force a redraw for immediate drag feedback or when idle.
-                if !self.animate || self.ui_state.mouse_down {
+                // While the vsync ticker drives frames, an extra redraw here would
+                // land out of phase with the compositor; hover and drag still need
+                // to feel instant, so those paths force one immediately.
+                let animating = self.animate
+                    || self.ui_state.is_animating()
+                    || self.secondary_windows.any_animating()
+                    || self.capture_pending();
+                if !animating || self.ui_state.mouse_down {
                     if let Some(w) = &self.window {
                         w.request_redraw();
                     }
@@ -2520,13 +2523,15 @@ impl ApplicationHandler for App {
                             .map(|w| w.scale_factor() as f32 * self.ui_zoom)
                             .unwrap_or(1.0);
                         let rem = (16.0 * scale).round();
-                        let hdr_h = (rem * 3.25).round();
-                        // Drag by the empty header strip between the title and the
-                        // right-hand button cluster.
-                        if self.ui_state.cursor.1 < hdr_h
-                            && self.ui_state.cursor.0 > rem * 3.0
-                            && self.ui_state.cursor.0 < self.size.0 as f32 - rem * 10.0
-                        {
+                        // Chrome owns the header geometry: controls route into
+                        // the UiState press path, the empty strip drags.
+                        let pw = self.size.0 as f32;
+                        let ph = self.size.1 as f32;
+                        let over_control =
+                            self.chrome.over_control(self.ui_state.cursor, pw, ph, rem);
+                        let in_drag = self.chrome.in_drag_zone(self.ui_state.cursor, pw, ph, rem)
+                            && self.ui_state.open_popup_id.is_none();
+                        if in_drag && !over_control {
                             if let Some(w) = &self.window {
                                 nui_shell::drag_window_live(w);
                             }
@@ -2671,7 +2676,7 @@ impl ApplicationHandler for App {
                         Key::Named(NamedKey::Space) if !focused_text => {
                             self.animate = !self.animate;
                             if self.animate {
-                                self.next_frame = Instant::now();
+                                self.last_anim_tick = Instant::now();
                             }
                         }
                         _ => {
@@ -2700,6 +2705,20 @@ impl ApplicationHandler for App {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        // Caption requests are applied here, never inside a paint pass.
+        if let Some(action) = self.pending_caption.take() {
+            if let Some(w) = &self.window {
+                match action {
+                    CaptionAction::Minimize => w.set_minimized(true),
+                    CaptionAction::Maximize => {
+                        let next = !w.is_maximized();
+                        w.set_maximized(next);
+                        self.chrome.state.maximized = next;
+                    }
+                }
+            }
+        }
+
         if let Some(q) = self.quit_at {
             if Instant::now() >= q {
                 if !self.quitting {
@@ -2712,9 +2731,11 @@ impl ApplicationHandler for App {
         }
 
         // A widget transition (menu slide, sidebar collapse, dialog pop, button flash)
-        // is animation too: keep the frame loop alive until every one has settled.
-        let ui_anim = self.ui_state.is_animating() || self.secondary_windows.any_animating();
-        let animating = self.animate || ui_anim || self.capture_pending();
+        // is animation too: the ticker must keep running until every one has settled.
+        let animating = self.animate
+            || self.ui_state.is_animating()
+            || self.secondary_windows.any_animating()
+            || self.capture_pending();
 
         // Idle means 0% CPU: reset the FPS counter so the header badge reads IDLE.
         if !animating {
@@ -2723,37 +2744,14 @@ impl ApplicationHandler for App {
             self.fps_at = Instant::now();
         }
 
-        let now = Instant::now();
-        if animating && now >= self.next_frame {
-            self.next_frame = now + Duration::from_millis(self.frame_ms);
-            if self.animate {
-                self.t += self.frame_ms as f32 / 1000.0;
-            }
-            if self.cloaked_capture {
-                // A hidden window is never asked to paint, so the screenshot is
-                // driven from here; `request_redraw` would produce nothing.
-                self.pump_cloaked_capture();
-            } else {
-                if let Some(w) = &self.window {
-                    w.request_redraw();
-                }
-                self.secondary_windows.request_redraw_all();
-            }
+        if animating != self.ticker.is_active() {
+            self.last_anim_tick = Instant::now();
         }
+        self.ticker.set_active(animating);
 
-        let mut next: Option<Instant> = if animating {
-            Some(self.next_frame)
-        } else {
-            None
-        };
-        if let Some(q) = self.quit_at {
-            next = Some(match next {
-                Some(n) if n < q => n,
-                _ => q,
-            });
-        }
-        match next {
-            Some(t) => event_loop.set_control_flow(ControlFlow::WaitUntil(t)),
+        // Frames come from the ticker thread; the loop itself only waits.
+        match self.quit_at {
+            Some(q) => event_loop.set_control_flow(ControlFlow::WaitUntil(q)),
             None => event_loop.set_control_flow(ControlFlow::Wait),
         }
     }
@@ -2764,7 +2762,8 @@ fn main() {
     let mut nopaint = false;
     let mut extra_ops: usize = 0;
     let mut seconds: Option<f64> = None;
-    let mut fps: f64 = 60.0;
+    // No `--fps` means compositor-synced pacing, which adapts to the display.
+    let mut fps_override: Option<f64> = None;
     // This machine is VRAM-starved: the softbuffer CPU renderer is the default;
     // `--backend gpu` opts back into the GL path.
     let mut backend = BackendKind::Cpu;
@@ -2819,21 +2818,31 @@ fn main() {
             }
             "--ops" => extra_ops = args.next().and_then(|v| v.parse().ok()).unwrap_or(0),
             "--seconds" => seconds = args.next().and_then(|v| v.parse().ok()),
-            "--fps" => fps = args.next().and_then(|v| v.parse().ok()).unwrap_or(60.0),
+            "--fps" => {
+                fps_override = Some(args.next().and_then(|v| v.parse().ok()).unwrap_or(60.0))
+            }
             "--screenshot" => screenshot = args.next(),
             "--light" => dark_mode = false,
             other => eprintln!("[nui-demo] unknown argument: {other}"),
         }
     }
 
-    let event_loop = EventLoop::new().unwrap();
+    let event_loop = EventLoop::<DemoEvent>::with_user_event()
+        .build()
+        .unwrap();
     event_loop.set_control_flow(ControlFlow::Wait);
     let quit_at = seconds.map(|s| Instant::now() + Duration::from_secs_f64(s));
 
-    let mut app = App::new(animate, quit_at, backend, font_engine, dark_mode);
-    if fps > 0.0 {
-        app.frame_ms = (1000.0 / fps).round().max(1.0) as u64;
-    }
+    let pacing = match fps_override {
+        Some(fps) => FramePacing::FixedFps(fps),
+        None => FramePacing::Vsync,
+    };
+    let proxy = event_loop.create_proxy();
+    let ticker = FrameTicker::start(pacing, move || {
+        proxy.send_event(DemoEvent::VsyncTick).is_ok()
+    });
+
+    let mut app = App::new(animate, quit_at, backend, font_engine, dark_mode, ticker);
     app.nopaint = nopaint;
     app.extra_ops = extra_ops;
     app.screenshot_path = screenshot;

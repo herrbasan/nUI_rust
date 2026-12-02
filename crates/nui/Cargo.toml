@@ -6,6 +6,7 @@ description = "NUI Rust — Dual-backend (GPU OpenGL 3.3 SDF + CPU Softbuffer) U
 publish = false
 
 [dependencies]
+nui-anim = { path = "../nui-anim" }
 winit.workspace = true
 raw-window-handle.workspace = true
 softbuffer.workspace = true

@@ -32,6 +32,56 @@ pub enum BackendKind {
     Cpu,
 }
 
+/// Transform applied to everything pushed while a scene group is active.
+///
+/// The group stack composes: opacities multiply, offsets add. A group's
+/// translation is a screen-space shift of the content — clips pushed *inside*
+/// the group move with it (see `Scene::push_clip`).
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct GroupState {
+    /// Alpha multiplier for everything inside the group, 0..=1.
+    pub opacity: f32,
+    /// Horizontal translation in physical pixels.
+    pub dx: f32,
+    /// Vertical translation in physical pixels.
+    pub dy: f32,
+}
+
+impl Default for GroupState {
+    fn default() -> Self {
+        Self {
+            opacity: 1.0,
+            dx: 0.0,
+            dy: 0.0,
+        }
+    }
+}
+
+impl GroupState {
+    /// Full group transform.
+    pub fn new(opacity: f32, dx: f32, dy: f32) -> Self {
+        Self { opacity, dx, dy }
+    }
+
+    /// Opacity-only group (no translation).
+    pub fn opacity(opacity: f32) -> Self {
+        Self {
+            opacity,
+            dx: 0.0,
+            dy: 0.0,
+        }
+    }
+
+    /// Translation-only group (fully opaque).
+    pub fn offset(dx: f32, dy: f32) -> Self {
+        Self {
+            opacity: 1.0,
+            dx,
+            dy,
+        }
+    }
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct QuadInstance {
@@ -59,6 +109,9 @@ pub struct Scene {
     pub image_rgba: Option<(u32, u32, Vec<u8>)>,
     /// Bumped by every `set_image`, so backends re-upload on change.
     pub image_gen: u64,
+    /// Composed group transforms. The top of the stack is the *accumulated*
+    /// transform (opacity multiplied, offsets added) of all active groups.
+    pub group_stack: Vec<GroupState>,
     glyph_scratch: Vec<PositionedGlyph>,
 }
 
@@ -75,6 +128,7 @@ impl Scene {
             static_gen: 0,
             image_rgba: None,
             image_gen: 0,
+            group_stack: Vec::with_capacity(8),
             glyph_scratch: Vec::with_capacity(256),
         }
     }
@@ -166,6 +220,7 @@ impl Scene {
         self.in_overlay = false;
         self.clip_stack.clear();
         self.overlay_clip_stack.clear();
+        self.group_stack.clear();
         self.static_count = 0;
         self.static_gen = self.static_gen.wrapping_add(1);
     }
@@ -180,6 +235,45 @@ impl Scene {
         self.in_overlay = false;
         self.clip_stack.clear();
         self.overlay_clip_stack.clear();
+        self.group_stack.clear();
+    }
+
+    /// Push a group transform. Composes with the enclosing group: opacity
+    /// multiplies, offsets add.
+    pub fn push_group(&mut self, g: GroupState) {
+        assert!(
+            g.opacity.is_finite() && (0.0..=1.0).contains(&g.opacity),
+            "push_group: opacity must be finite and in 0..=1, got {}",
+            g.opacity
+        );
+        assert!(
+            g.dx.is_finite() && g.dy.is_finite(),
+            "push_group: dx/dy must be finite, got ({}, {})",
+            g.dx,
+            g.dy
+        );
+        let composed = match self.group_stack.last() {
+            Some(prev) => GroupState {
+                opacity: prev.opacity * g.opacity,
+                dx: prev.dx + g.dx,
+                dy: prev.dy + g.dy,
+            },
+            None => g,
+        };
+        self.group_stack.push(composed);
+    }
+
+    /// Pop the innermost group transform.
+    pub fn pop_group(&mut self) {
+        assert!(
+            self.group_stack.pop().is_some(),
+            "Scene::pop_group called on empty group stack"
+        );
+    }
+
+    /// The composed transform of the innermost active group, if any.
+    pub fn current_group(&self) -> Option<GroupState> {
+        self.group_stack.last().copied()
     }
 
     pub fn current_clip(&self) -> [f32; 4] {
@@ -197,6 +291,17 @@ impl Scene {
     }
 
     pub fn push_clip(&mut self, x: f32, y: f32, w: f32, h: f32) {
+        // A clip pushed inside a group moves with the group's content, so its
+        // origin is shifted by the group's translation before intersecting with
+        // the enclosing clip. Clips pushed outside the group stay put.
+        let (x, y) = if self.in_overlay {
+            (x, y)
+        } else {
+            match self.group_stack.last() {
+                Some(g) => (x + g.dx, y + g.dy),
+                None => (x, y),
+            }
+        };
         let prev = self.current_clip();
         let nx0 = x.max(prev[0]);
         let ny0 = y.max(prev[1]);
@@ -237,11 +342,17 @@ impl Scene {
 
     #[inline]
     fn push_instance(&mut self, inst: QuadInstance) {
+        // Overlays are top-layer: the group stack is suspended for them, exactly
+        // as the clip stack is.
         if self.in_overlay {
             self.overlay_instances.push(inst);
-        } else {
-            self.instances.push(inst);
+            return;
         }
+        let inst = match self.group_stack.last() {
+            Some(g) => apply_group(inst, *g),
+            None => inst,
+        };
+        self.instances.push(inst);
     }
 
     #[inline]
@@ -455,6 +566,41 @@ impl Scene {
 // GPU Backend (glow OpenGL 3.3 Instanced SDF + Glyph Atlas)
 // ============================================================================
 
+/// Apply a group transform to an instance.
+///
+/// The instance format overloads its fields per primitive kind, so the kind
+/// decides which fields carry a colour (and therefore an alpha) and which carry
+/// geometry:
+/// - kind 0 (sharp / rounded rect): `fill_color[3]` and `border_color[3]` are alphas.
+/// - kind 1 / 2 (Swash / Fontdue glyph): `fill_color[3]` is the alpha.
+/// - kind 3 (SDF shadow): `fill_color[3]` is the alpha.
+/// - kind 4 (AA capsule line): `border_color.xyzw` holds the two endpoints
+///   (not a colour!), `fill_color[3]` is the alpha.
+/// - kind 5 (RGBA image quad): `fill_color[3]` is the alpha.
+///
+/// `params[0]` / `params[1]` (radius, border width) are never scaled: v1 has
+/// no `scale` in a group.
+fn apply_group(mut inst: QuadInstance, g: GroupState) -> QuadInstance {
+    let kind = (inst.params[2] + 0.5) as i32;
+    inst.fill_color[3] *= g.opacity;
+    inst.rect[0] += g.dx;
+    inst.rect[1] += g.dy;
+    match kind {
+        0 => {
+            inst.border_color[3] *= g.opacity;
+        }
+        4 => {
+            // Endpoints ride in border_color.xyzw — translate both points.
+            inst.border_color[0] += g.dx;
+            inst.border_color[1] += g.dy;
+            inst.border_color[2] += g.dx;
+            inst.border_color[3] += g.dy;
+        }
+        _ => {}
+    }
+    inst
+}
+
 struct GpuState {
     gl: glow::Context,
     gl_context: PossiblyCurrentContext,
@@ -606,8 +752,9 @@ void main() {
     } else if (kind == 5) {
         // Premultiplied RGBA image quad (cover art), normalized UVs.
         vec4 c = texture(u_image, v_uv);
-        if (c.a <= 0.002) discard;
-        frag_color = vec4(c.rgb * c.a, c.a);
+        float a = c.a * v_fill.a;
+        if (a <= 0.002) discard;
+        frag_color = vec4(c.rgb * a, a);
     } else if (kind == 4) {
         // 2D capsule line segment from v_border.xy to v_border.zw with radius v_params.x
         vec2 pa = v_screen_px - v_border.xy;
@@ -754,6 +901,40 @@ impl Renderer {
                 label: String::new(),
             },
         )
+    }
+
+    /// GPU-only constructor: builds the GL backend on a window that is created
+    /// hidden and is never revealed. Used for capture/test paths that need a
+    /// real GL context without disturbing the desktop. `None` when no GL 3.3
+    /// context is available on this machine.
+    pub fn new_gpu(
+        event_loop: &ActiveEventLoop,
+        attrs: WindowAttributes,
+        base: crate::widgets::Color,
+    ) -> Option<(Arc<Window>, Self)> {
+        let attrs = attrs
+            .with_theme(Some(winit::window::Theme::Dark))
+            .with_visible(false);
+        let (win, gpu) = Self::try_init_gpu(event_loop, attrs)?;
+        #[cfg(target_os = "windows")]
+        {
+            Self::set_win32_background(&win, base);
+            Self::set_win32_cloak(&win, true);
+        }
+        let _ = base;
+        Some((
+            win.clone(),
+            Self {
+                active: BackendKind::Gpu,
+                gpu: Some(gpu),
+                cpu: None,
+                window: win,
+                pending_reveal: false,
+                reveal_at: None,
+                frames: 0,
+                label: String::new(),
+            },
+        ))
     }
 
     #[cfg(target_os = "windows")]
@@ -1391,6 +1572,25 @@ impl Renderer {
         self.reveal_if_pending();
     }
 
+    /// Render `scene` and return `w * h * 4` RGBA8 bytes, top-to-bottom with
+    /// alpha forced opaque. `Gpu` draws into the GL surface and reads the back
+    /// buffer (no temp file); `Cpu` rasterizes directly.
+    pub fn render_to_rgba(
+        &mut self,
+        w: u32,
+        h: u32,
+        scene: &Scene,
+        text_sys: &mut TextSystem,
+    ) -> Vec<u8> {
+        assert!(w > 0 && h > 0, "render_to_rgba: zero-sized target");
+        if self.active == BackendKind::Gpu && self.gpu.is_some() {
+            let gpu = self.gpu.as_mut().expect("gpu backend present");
+            Self::gpu_draw_scene(gpu, w, h, scene, text_sys);
+            return Self::gpu_read_top_down(gpu, w, h);
+        }
+        rasterize_cpu(w, h, scene, text_sys)
+    }
+
     fn render_gpu(
         &mut self,
         w: u32,
@@ -1400,6 +1600,28 @@ impl Renderer {
         screenshot_path: Option<&str>,
     ) {
         let Some(gpu) = &mut self.gpu else { return };
+        Self::gpu_draw_scene(gpu, w, h, scene, text_sys);
+
+        if let Some(path) = screenshot_path {
+            let raw = Self::gpu_read_top_down(gpu, w, h);
+            if let Some(mut pm) = tiny_skia::Pixmap::new(w, h) {
+                pm.data_mut().copy_from_slice(&raw);
+                let _ = pm.save_png(path);
+            }
+        }
+        let _ = gpu.gl_surface.swap_buffers(&gpu.gl_context);
+    }
+
+    /// Bind this window's GL context, upload the changed textures, clear to the
+    /// scene background and issue the single instanced draw. Shared by
+    /// `render_gpu` (present) and `render_to_rgba` (readback).
+    fn gpu_draw_scene(
+        gpu: &mut GpuState,
+        w: u32,
+        h: u32,
+        scene: &Scene,
+        text_sys: &mut TextSystem,
+    ) {
         // Multi-window: rendering runs on one UI thread, so another window's context may
         // be current — always bind THIS window's context + surface before any GL call.
         let _ = gpu.gl_context.make_current(&gpu.gl_surface);
@@ -1484,34 +1706,36 @@ impl Renderer {
                     .draw_arrays_instanced(glow::TRIANGLES, 0, 6, count as i32);
             }
 
-            if let Some(path) = screenshot_path {
-                let mut raw = vec![0u8; (w as usize) * (h as usize) * 4];
-                gpu.gl.read_pixels(
-                    0,
-                    0,
-                    w as i32,
-                    h as i32,
-                    glow::RGBA,
-                    glow::UNSIGNED_BYTE,
-                    glow::PixelPackData::Slice(Some(&mut raw)),
-                );
-                if let Some(mut pm) = tiny_skia::Pixmap::new(w, h) {
-                    let dst = pm.data_mut();
-                    let row_bytes = (w as usize) * 4;
-                    for y in 0..h as usize {
-                        let src_row = (h as usize - 1 - y) * row_bytes;
-                        let dst_row = y * row_bytes;
-                        dst[dst_row..dst_row + row_bytes]
-                            .copy_from_slice(&raw[src_row..src_row + row_bytes]);
-                        for px in dst[dst_row..dst_row + row_bytes].chunks_exact_mut(4) {
-                            px[3] = 255;
-                        }
-                    }
-                    let _ = pm.save_png(path);
-                }
+        }
+    }
+
+    /// `gl.read_pixels` of the current back buffer, flipped to top-to-bottom
+    /// RGBA8 rows with alpha forced opaque.
+    fn gpu_read_top_down(gpu: &GpuState, w: u32, h: u32) -> Vec<u8> {
+        let mut raw = vec![0u8; (w as usize) * (h as usize) * 4];
+        unsafe {
+            gpu.gl.read_pixels(
+                0,
+                0,
+                w as i32,
+                h as i32,
+                glow::RGBA,
+                glow::UNSIGNED_BYTE,
+                glow::PixelPackData::Slice(Some(&mut raw)),
+            );
+        }
+        let row_bytes = (w as usize) * 4;
+        let mut out = vec![0u8; raw.len()];
+        for y in 0..h as usize {
+            let src_row = (h as usize - 1 - y) * row_bytes;
+            let dst_row = y * row_bytes;
+            out[dst_row..dst_row + row_bytes]
+                .copy_from_slice(&raw[src_row..src_row + row_bytes]);
+            for px in out[dst_row..dst_row + row_bytes].chunks_exact_mut(4) {
+                px[3] = 255;
             }
         }
-        let _ = gpu.gl_surface.swap_buffers(&gpu.gl_context);
+        out
     }
 
     fn render_cpu(
@@ -1814,7 +2038,7 @@ impl Renderer {
                 let y0 = (y.floor() as i32).clamp(cy0, cy1);
                 let x1 = ((x + rw).ceil() as i32).clamp(cx0, cx1);
                 let y1 = ((y + rh).ceil() as i32).clamp(cy0, cy1);
-                if x1 <= x0 || y1 <= y0 {
+                if x1 <= x0 || y1 <= y0 || a == 0 {
                     continue;
                 }
                 let sx_scale = (iw.saturating_sub(1)) as f32;
@@ -1839,15 +2063,20 @@ impl Renderer {
                             let bot = c as f32 * (1.0 - fx) + d as f32 * fx;
                             (top * (1.0 - fy) + bot * fy).clamp(0.0, 255.0) as u8
                         };
-                        let a = lerp(rgba[i00 + 3], rgba[i10 + 3], rgba[i01 + 3], rgba[i11 + 3]);
-                        if a == 0 {
+                        let tex_a = lerp(rgba[i00 + 3], rgba[i10 + 3], rgba[i01 + 3], rgba[i11 + 3]);
+                        let out_a = if a == 255 {
+                            tex_a
+                        } else {
+                            ((tex_a as u16 * a as u16 + 127) / 255) as u8
+                        };
+                        if out_a == 0 {
                             continue;
                         }
                         let cr = lerp(rgba[i00], rgba[i10], rgba[i01], rgba[i11]);
                         let cg = lerp(rgba[i00 + 1], rgba[i10 + 1], rgba[i01 + 1], rgba[i11 + 1]);
                         let cb = lerp(rgba[i00 + 2], rgba[i10 + 2], rgba[i01 + 2], rgba[i11 + 2]);
                         let dst = &mut buf[row_off + px as usize];
-                        *dst = crate::text::GammaLut::blend_naive_srgb(*dst, cr, cg, cb, a);
+                        *dst = crate::text::GammaLut::blend_naive_srgb(*dst, cr, cg, cb, out_a);
                     }
                 }
             } else {
@@ -1858,6 +2087,10 @@ impl Renderer {
                 let gh = inst.rect[3] as i32;
                 let ux = inst.uv_rect[0] as usize;
                 let uy = inst.uv_rect[1] as usize;
+
+                if a == 0 {
+                    continue;
+                }
 
                 for row in 0..gh {
                     let py = gy + row;
@@ -1872,14 +2105,19 @@ impl Renderer {
                             continue;
                         }
                         let cov = text_sys.atlas[src_row + col as usize];
-                        if cov == 0 {
+                        let eff_cov = if a == 255 {
+                            cov
+                        } else {
+                            ((cov as u16 * a as u16 + 127) / 255) as u8
+                        };
+                        if eff_cov == 0 {
                             continue;
                         }
                         let dst_idx = dst_row + px as usize;
                         buf[dst_idx] = if kind == 1 {
-                            text_sys.gamma.blend_linear(buf[dst_idx], r, g, b, cov)
+                            text_sys.gamma.blend_linear(buf[dst_idx], r, g, b, eff_cov)
                         } else {
-                            crate::text::GammaLut::blend_naive_srgb(buf[dst_idx], r, g, b, cov)
+                            crate::text::GammaLut::blend_naive_srgb(buf[dst_idx], r, g, b, eff_cov)
                         };
                     }
                 }
@@ -1967,6 +2205,33 @@ impl Renderer {
         };
         Self::blend_sdf_color(dst, outer_a, bmix, fill, border);
     }
+}
+
+/// Rasterize `scene` on the CPU backend into `w * h * 4` RGBA8 bytes,
+/// top-to-bottom with alpha forced opaque. The readback twin of the GPU path;
+/// no window or surface is needed.
+pub fn rasterize_cpu(w: u32, h: u32, scene: &Scene, text_sys: &TextSystem) -> Vec<u8> {
+    assert!(w > 0 && h > 0, "rasterize_cpu: zero-sized target");
+    let n_px = (w as usize) * (h as usize);
+    let bg_packed =
+        ((scene.bg.0 as u32) << 16) | ((scene.bg.1 as u32) << 8) | (scene.bg.2 as u32);
+    let mut pixels = vec![bg_packed; n_px];
+    Renderer::rasterize_slice(
+        &mut pixels,
+        w,
+        h,
+        &scene.instances,
+        text_sys,
+        scene.image_rgba.as_ref(),
+    );
+    let mut out = vec![0u8; n_px * 4];
+    for (i, &p) in pixels.iter().enumerate() {
+        out[i * 4] = ((p >> 16) & 0xFF) as u8;
+        out[i * 4 + 1] = ((p >> 8) & 0xFF) as u8;
+        out[i * 4 + 2] = (p & 0xFF) as u8;
+        out[i * 4 + 3] = 255;
+    }
+    out
 }
 
 #[cfg(test)]

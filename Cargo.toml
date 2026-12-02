@@ -4,6 +4,7 @@ members = [
     "crates/nui",
     "crates/nui-shell",
     "crates/nui-demo",
+    "crates/nui-anim",
 ]
 
 [workspace.dependencies]

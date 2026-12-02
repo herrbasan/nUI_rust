@@ -1,13 +1,22 @@
 # nUI_rust — LLM briefing
 
-Native Rust UI toolkit. Three crates:
+Native Rust UI toolkit. Four crates:
 
-- **`crates/nui`** — the library. **Zero** application or audio dependencies. Keep it
-  general-purpose so it stays extractable.
+- **`crates/nui-anim`** — zero-dependency, host-clocked general-purpose animation engine
+  (`AnimEngine`, `Timeline`, `Tween`, `Ease` catalog + exact `CubicBezier`, typed
+  generation-checked `Channel<T>`, single-owner invariant, declarative `toward`, lifecycle events).
+  Re-exported by `nui` as `nui::anim`.
+- **`crates/nui`** — the library. **Zero** application or audio dependencies (depends on `nui-anim`).
+  Keep it general-purpose so it stays extractable.
 - **`crates/nui-shell`** — the native app runtime on top of nui: `WindowManager`/`WindowSpec`,
-  tray, taskbar grouping, drag/resize, focus helpers, and `single_instance` (Windows-only for now,
-  keyed by caller-supplied instance id, opaque string messages). Owns `src/window.rs`.
-  `nui::diag::diag` is `pub` so the shell can write host lifecycle diagnostics.
+  tray, taskbar grouping, drag/resize, focus helpers, `single_instance` (Windows-only for now,
+  keyed by caller-supplied instance id, opaque string messages), and **`FrameTicker`**
+  (`src/frame_ticker.rs`): one background thread that wakes the host per frame, either locked to
+  the DWM composition cycle via `DwmFlush()` (adapts to 60/120/144/240 Hz on GPU *and* CPU
+  backends, falls back to a 60 Hz high-resolution waitable timer and re-probes DWM when it fails)
+  or at a `FixedFps` cadence. Unacked ticks coalesce, and an inactive ticker is fully parked on a
+  condvar — zero idle CPU. Owns `src/window.rs`. `nui::diag::diag` is `pub` so the shell can write
+  host lifecycle diagnostics.
 - **`crates/nui-demo`** — component playground. Depends only on `nui` + `nui-shell` + `winit`. Never on app code.
   This is the iteration surface for design work: `cargo run -p nui-demo --release`.
 
@@ -15,9 +24,9 @@ Native Rust UI toolkit. Three crates:
 
 | File | Contents |
 |---|---|
-| `render.rs` | Dual backend — GPU instanced OpenGL 3.3 SDF and CPU `softbuffer` blitter with a static-layer cache. Primitive `kind = 0..5`: 0 sharp rect, 1 Swash glyph, 2 Fontdue glyph, 3 SDF shadow, 4 AA capsule line, 5 RGBA image quad. Everything carries a per-instance `clip_rect`. Zero-flash window reveal via `DWMWA_CLOAK` + first-fill brush; windows are created hidden and uncloaked after the first presented frame. |
+| `render.rs` | Dual backend — GPU instanced OpenGL 3.3 SDF and CPU `softbuffer` blitter with a static-layer cache. Primitive `kind = 0..5`: 0 sharp rect, 1 Swash glyph, 2 Fontdue glyph, 3 SDF shadow, 4 AA capsule line, 5 RGBA image quad. Everything carries a per-instance `clip_rect`. Composable `GroupState` stack (`push_group`/`pop_group`: opacity + offset, suspended during overlays, clips inside groups translate). Zero-flash window reveal via `DWMWA_CLOAK` + first-fill brush; windows are created hidden and uncloaked after the first presented frame. |
 | `text.rs` | Swash OpenType shaping (`kern`/`liga`), Skrifa hinting, 4-bin horizontal subpixel positioning, linear-light gamma LUT, `2048x2048` glyph atlas, shaped-run caching, `layout_rotated_ccw45`. Never clear the atlas mid-frame — `prepare_frame()` flushes at frame start. |
-| `widgets.rs` | `nui_wc2` v3.0.0 "slate" theme tokens, interactive widgets, `virtual_list`, waveform, polyline, Win32 clipboard, dropzone. |
+| `widgets.rs` | `nui_wc2` v3.0.0 "slate" theme tokens, `UiState` (owns `nui_anim::AnimEngine`, lag-smoothed `dt`, frame-boundary `anim_events`), interactive widgets (`Ui::anim_toward`/`anim_set`/`anim_value`/`push_group`/`pop_group`), `virtual_list`, waveform, polyline, Win32 clipboard, dropzone. |
 | `layout.rs` | Declarative layout engine — `Length`, `cols`/`rows`, `layout_grid`, cards, input groups, form fields. |
 | `window.rs` | **Moved to `crates/nui-shell/src/window.rs` (2026-11-29).** Multi-window manager (`WindowManager`, `ManagedWindow`, shared text-atlas sync, tray icon, taskbar grouping, fast OS focus). |
 | `diag.rs` | Diagnostics scaffolding. |
@@ -25,8 +34,10 @@ Native Rust UI toolkit. Three crates:
 ## Rules
 
 - Dark mode by default (`Theme::dark(rem)`); light mode stays supported and toggleable.
-- Zero idle CPU: `ControlFlow::Wait` when static, and gate `request_redraw()` on `next_frame`
-  inside `about_to_wait` — never call it unconditionally.
+- Zero idle CPU: `ControlFlow::Wait` when static; frames come from `nui_shell::FrameTicker`
+  (`set_active` in `about_to_wait`), never from a `WaitUntil(now + 16ms)` timer. Ack a tick only
+  after its frame work: an early ack re-queues the next tick while the frame renders, so winit's
+  queue never empties and `about_to_wait` (quit check, ticker activation) stops running.
 - Startup latency is a feature: FFmpeg-free here, but the first frame must still never flash
   (hidden-create → first present → uncloak).
 - **Frameless windows ride winit's undecorated path — never style surgery.** Keep the native

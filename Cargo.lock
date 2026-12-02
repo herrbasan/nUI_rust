@@ -871,12 +871,17 @@ dependencies = [
  "glow",
  "glutin",
  "glutin-winit",
+ "nui-anim",
  "raw-window-handle",
  "softbuffer",
  "swash",
  "tiny-skia 0.12.0",
  "winit",
 ]
+
+[[package]]
+name = "nui-anim"
+version = "0.1.0"
 
 [[package]]
 name = "nui-demo"
