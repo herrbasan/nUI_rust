@@ -25,7 +25,7 @@ const VSYNC_FALLBACK: Duration = Duration::from_nanos(16_667_000);
 const DWM_REPROBE_FRAMES: u32 = 120;
 
 /// Frame cadence requested by the host.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum FramePacing {
     /// Lock to the Windows DWM composition cycle via `DwmFlush()`. Adapts to the
     /// real display refresh rate on both the GPU and the CPU backend, because
@@ -36,10 +36,36 @@ pub enum FramePacing {
     FixedFps(f64),
 }
 
-#[derive(Default)]
+impl FramePacing {
+    /// # Panics
+    /// [`FramePacing::FixedFps`] demands a finite `fps > 0.0`.
+    fn validate(self) -> FramePacing {
+        if let FramePacing::FixedFps(fps) = self {
+            assert!(
+                fps.is_finite() && fps > 0.0,
+                "FramePacing::FixedFps needs a finite fps > 0, got {fps}"
+            );
+        }
+        self
+    }
+}
+
 struct State {
     active: bool,
     stop: bool,
+    /// Latest cadence. The worker reads it before every wait, so a host can
+    /// switch between base and high rate without restarting the thread.
+    pacing: FramePacing,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        State {
+            active: false,
+            stop: false,
+            pacing: FramePacing::Vsync,
+        }
+    }
 }
 
 struct Shared {
@@ -75,14 +101,12 @@ impl FrameTicker {
     /// # Panics
     /// [`FramePacing::FixedFps`] demands a finite `fps > 0.0`.
     pub fn start(pacing: FramePacing, wake: impl Fn() -> bool + Send + 'static) -> FrameTicker {
-        if let FramePacing::FixedFps(fps) = pacing {
-            assert!(
-                fps.is_finite() && fps > 0.0,
-                "FramePacing::FixedFps needs a finite fps > 0, got {fps}"
-            );
-        }
+        let pacing = pacing.validate();
         let shared = Arc::new(Shared {
-            state: Mutex::new(State::default()),
+            state: Mutex::new(State {
+                pacing,
+                ..State::default()
+            }),
             cvar: Condvar::new(),
             active: AtomicBool::new(false),
             pending: AtomicBool::new(false),
@@ -91,7 +115,7 @@ impl FrameTicker {
         let worker = shared.clone();
         let handle = thread::Builder::new()
             .name("nui-frame-ticker".to_string())
-            .spawn(move || run(worker, pacing, &wake))
+            .spawn(move || run(worker, &wake))
             .expect("failed to spawn nui-frame-ticker thread");
         FrameTicker {
             shared,
@@ -114,6 +138,31 @@ impl FrameTicker {
         self.shared.active.load(Ordering::Acquire)
     }
 
+    /// Replaces the frame cadence in place. The worker reads the latest pacing
+    /// before every wait, so a host that needs full rate only while something
+    /// animates can switch between cadences without restarting the thread.
+    /// A change may only take effect after an already in-flight wait.
+    ///
+    /// # Panics
+    /// [`FramePacing::FixedFps`] demands a finite `fps > 0.0`.
+    pub fn set_pacing(&self, pacing: FramePacing) {
+        let pacing = pacing.validate();
+        let changed = {
+            let mut state = self.shared.lock();
+            let changed = state.pacing != pacing;
+            state.pacing = pacing;
+            changed
+        };
+        if changed {
+            self.shared.cvar.notify_one();
+        }
+    }
+
+    /// The cadence the worker will use for its next wait.
+    pub fn pacing(&self) -> FramePacing {
+        self.shared.lock().pacing
+    }
+
     /// Releases the next tick. The host calls this when it handles the wake
     /// event; without it a slow frame suppresses further ticks instead of
     /// piling them up in the event queue.
@@ -133,10 +182,10 @@ impl Drop for FrameTicker {
     }
 }
 
-fn run(shared: Arc<Shared>, pacing: FramePacing, wake: &(dyn Fn() -> bool + Send)) {
+fn run(shared: Arc<Shared>, wake: &(dyn Fn() -> bool + Send)) {
     let mut pacer = Pacer::new();
     loop {
-        {
+        let pacing = {
             let mut state = shared.lock();
             while !state.active && !state.stop {
                 state = shared
@@ -147,7 +196,8 @@ fn run(shared: Arc<Shared>, pacing: FramePacing, wake: &(dyn Fn() -> bool + Send
             if state.stop {
                 return;
             }
-        }
+            state.pacing
+        };
 
         pacer.wait(pacing);
 
@@ -291,15 +341,13 @@ mod win {
             flags: u32,
             access: u32,
         ) -> isize;
-        // winbase.h maps the `...ExW` macro onto the unsuffixed export.
-        fn SetWaitableTimerEx(
+        fn SetWaitableTimer(
             timer: isize,
             due: *const i64,
             period: i32,
             routine: *const c_void,
             arg: *const c_void,
-            resume: u32,
-            flags: u32,
+            resume: i32,
         ) -> i32;
         fn WaitForSingleObject(handle: isize, millis: u32) -> u32;
         fn CloseHandle(handle: isize) -> i32;
@@ -352,14 +400,15 @@ mod win {
         pub fn wait(&self, interval: Duration) -> bool {
             // Negative due time = relative, in 100 ns units.
             let due = -((interval.as_nanos().max(100) / 100) as i64);
+            // Match winit's high-resolution timer path: the non-Ex setter is
+            // the supported call for CREATE_WAITABLE_TIMER_HIGH_RESOLUTION.
             let set = unsafe {
-                SetWaitableTimerEx(
+                SetWaitableTimer(
                     self.handle,
                     &due,
                     0,
                     std::ptr::null(),
                     std::ptr::null(),
-                    0,
                     0,
                 )
             };
@@ -509,6 +558,84 @@ mod tests {
     #[should_panic(expected = "FramePacing::FixedFps")]
     fn fixed_fps_nan_panics() {
         let _ = FrameTicker::start(FramePacing::FixedFps(f64::NAN), || true);
+    }
+
+    /// Counts ticks observed over `window`, acking continuously so the next is
+    /// released; the pace measurement the cadence switch relies on.
+    fn ticks_during(ticker: &FrameTicker, counter: &AtomicUsize, window: Duration) -> usize {
+        let start = counter.load(Ordering::SeqCst);
+        let deadline = Instant::now() + window;
+        while Instant::now() < deadline {
+            // An unacked tick left over from the previous window would stall
+            // this one, so release unconditionally.
+            ticker.ack_tick();
+            thread::sleep(Duration::from_millis(1));
+        }
+        counter.load(Ordering::SeqCst) - start
+    }
+
+    #[test]
+    fn set_pacing_switches_cadence_without_restart() {
+        let ticks = Arc::new(AtomicUsize::new(0));
+        let counter = ticks.clone();
+        let ticker = FrameTicker::start(FramePacing::FixedFps(1000.0), move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+            true
+        });
+        ticker.set_active(true);
+        let fast = ticks_during(&ticker, &ticks, Duration::from_millis(120));
+        assert!(
+            fast >= 20,
+            "fast cadence produced only {fast} ticks in 120 ms"
+        );
+
+        ticker.set_pacing(FramePacing::FixedFps(10.0));
+        assert_eq!(ticker.pacing(), FramePacing::FixedFps(10.0));
+        let slow = ticks_during(&ticker, &ticks, Duration::from_millis(250));
+        assert!(
+            (1..=6).contains(&slow),
+            "slow cadence produced {slow} ticks in 250 ms (expected ~2)"
+        );
+
+        // Switching back mid-session must work as well.
+        ticker.set_pacing(FramePacing::FixedFps(1000.0));
+        let fast_again = ticks_during(&ticker, &ticks, Duration::from_millis(120));
+        assert!(
+            fast_again >= 20,
+            "cadence switch back produced only {fast_again} ticks in 120 ms"
+        );
+        ticker.set_active(false);
+        drop(ticker);
+    }
+
+    #[test]
+    fn set_pacing_to_the_same_cadence_is_a_noop() {
+        let ticks = Arc::new(AtomicUsize::new(0));
+        let counter = ticks.clone();
+        let ticker = FrameTicker::start(FramePacing::FixedFps(100.0), move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+            true
+        });
+        ticker.set_active(true);
+        assert!(wait_for(&ticks, 1, Duration::from_secs(2)), "no first tick");
+        ticker.ack_tick();
+        assert!(wait_for(&ticks, 2, Duration::from_secs(2)), "no second tick");
+        ticker.set_pacing(FramePacing::FixedFps(100.0));
+        assert_eq!(ticker.pacing(), FramePacing::FixedFps(100.0));
+        ticker.ack_tick();
+        assert!(
+            wait_for(&ticks, 3, Duration::from_secs(2)),
+            "an unchanged cadence stalled the stream"
+        );
+        ticker.set_active(false);
+        drop(ticker);
+    }
+
+    #[test]
+    #[should_panic(expected = "FramePacing::FixedFps")]
+    fn set_pacing_rejects_invalid_fps() {
+        let ticker = FrameTicker::start(FramePacing::FixedFps(60.0), || true);
+        ticker.set_pacing(FramePacing::FixedFps(0.0));
     }
 
     #[cfg(target_os = "windows")]

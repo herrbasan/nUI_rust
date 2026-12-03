@@ -15,8 +15,11 @@ Native Rust UI toolkit. Four crates:
   the DWM composition cycle via `DwmFlush()` (adapts to 60/120/144/240 Hz on GPU *and* CPU
   backends, falls back to a 60 Hz high-resolution waitable timer and re-probes DWM when it fails)
   or at a `FixedFps` cadence. Unacked ticks coalesce, and an inactive ticker is fully parked on a
-  condvar — zero idle CPU. Owns `src/window.rs`. `nui::diag::diag` is `pub` so the shell can write
-  host lifecycle diagnostics.
+  condvar — zero idle CPU. `set_pacing` swaps the cadence in place while active *or* parked, so a
+  host can drop from compositor rate to a base playback rate and back without restarting the
+  thread (adopted by `soundApp_R`, which owns the ticker and switches between `Vsync`/`--fps` high
+  rate and a 66 ms base rate). Owns `src/window.rs`. `nui::diag::diag` is `pub` so the shell can
+  write host lifecycle diagnostics.
 - **`crates/nui-demo`** — component playground. Depends only on `nui` + `nui-shell` + `winit`. Never on app code.
   This is the iteration surface for design work: `cargo run -p nui-demo --release`.
 
@@ -35,9 +38,10 @@ Native Rust UI toolkit. Four crates:
 
 - Dark mode by default (`Theme::dark(rem)`); light mode stays supported and toggleable.
 - Zero idle CPU: `ControlFlow::Wait` when static; frames come from `nui_shell::FrameTicker`
-  (`set_active` in `about_to_wait`), never from a `WaitUntil(now + 16ms)` timer. Ack a tick only
-  after its frame work: an early ack re-queues the next tick while the frame renders, so winit's
-  queue never empties and `about_to_wait` (quit check, ticker activation) stops running.
+  (`set_pacing` + `set_active` in `about_to_wait`), never from a `WaitUntil(now + 16ms)` timer.
+  Ack a tick only after its frame work: an early ack re-queues the next tick while the frame
+  renders, so winit's queue never empties and `about_to_wait` (quit check, ticker activation)
+  stops running.
 - Startup latency is a feature: FFmpeg-free here, but the first frame must still never flash
   (hidden-create → first present → uncloak).
 - **Frameless windows ride winit's undecorated path — never style surgery.** Keep the native

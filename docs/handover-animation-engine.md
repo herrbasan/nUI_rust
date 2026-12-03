@@ -5,6 +5,14 @@ Repo: `herrbasan/nUI_rust` (`master`)
 Last pushed commit: `ee4a809` (`nui-anim engine, Scene groups, widget migration, and DWM FrameTicker`)
 Uncommitted working tree on top of `ee4a809`: `cacheAsBitmap` (`kind = 6` cached surfaces + `Ui` freeze/thaw API + `Ui::dialog` bitmap transitions) + Step 4 (`nui-demo` tab panel entrance) + docs.
 
+## 0. 2026-12-03 update — `soundApp_R` adoption
+
+- The uncommitted pass above was verified and pushed as `9d1d5b7`.
+- `FrameTicker::set_pacing` now changes cadence in place. `soundApp_R` owns a ticker and receives `AppEvent::FrameTick`: base playback uses `FixedFps(1000 / 66)`, while loads, transitions, drags, and Monitoring/Mixer use compositor `Vsync` (or explicit `--fps`). The event loop itself only uses `Wait` / `WaitUntil(quit)`.
+- The app-owned cover crossfade now uses a reserved `nui::anim` channel (`power2().out()`, 0.2 s) instead of its own `Instant` + easing function.
+- **Win32 fixed-rate gotcha:** use `SetWaitableTimer`, exactly as winit does, with `CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`. `SetWaitableTimerEx` passed isolated unit tests but crashed after ~3 s when sustained ticking ran beside a winit event loop in release builds. Replacing it with the non-Ex setter fixed both `nui-demo --animate --fps 60` and `soundApp_R` active playback.
+- Verification: nUI workspace **127 passing**; `nui-shell` release tests **16 passing**; soundApp **109 passing / 13 ignored / 1 pre-existing audio-latency failure** (`tape_param_change_latency_real_pipeline`). Cloaked static screenshot is byte-identical to the pre-migration baseline; active playback runs five seconds at ~15 fps with zero reported slow frames.
+
 ## 1. What landed
 
 ### Pushed in `ee4a809`
