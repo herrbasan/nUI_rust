@@ -709,6 +709,18 @@ pub enum KeyCmd {
     Activate,
 }
 
+/// One `cacheAsBitmap` entry: the rasterized surface plus the parameters it was
+/// baked with. A mismatch on any of them (or a released handle) triggers a
+/// re-bake; the `SurfaceId` is reused in place so texture memory does not churn.
+struct FrozenSurface {
+    key: u32,
+    id: crate::render::SurfaceId,
+    w: u32,
+    h: u32,
+    dark: bool,
+    rem_bits: u32,
+}
+
 pub struct UiState {
     pub cursor: (f32, f32),
     pub mouse_down: bool,
@@ -735,6 +747,9 @@ pub struct UiState {
     // and the grab offset while dragging a scrollbar thumb.
     pub scroll_offsets: Vec<(u32, f32)>,
     pub scroll_drag_grab: f32,
+
+    // `cacheAsBitmap`: baked surfaces keyed by caller id (dialogs, panels).
+    frozen_surfaces: Vec<FrozenSurface>,
 
     // Keyboard focus ring (Phase 1.4): focusable ids in draw order (rebuilt each
     // frame), whether the ring is visible (`:focus-visible`), and the OS file-drop
@@ -813,6 +828,7 @@ impl UiState {
             text_scroll_x: 0.0,
             scroll_offsets: Vec::new(),
             scroll_drag_grab: 0.0,
+            frozen_surfaces: Vec::new(),
             focus_order: Vec::new(),
             focus_visible: false,
             hovered_file: None,
@@ -1065,6 +1081,152 @@ impl<'a> Ui<'a> {
     /// Pop the innermost scene group.
     pub fn pop_group(&mut self) {
         self.scene.pop_group();
+    }
+
+    // -------------------------------------------------------- cacheAsBitmap
+
+    /// Bake `draw_fn` into a premultiplied RGBA8 bitmap of `w * h`.
+    ///
+    /// The draw runs against a scratch [`Scene`] and a neutral [`UiState`] (no
+    /// cursor, no clicks), with the caller's scroll offsets copied in so scrolled
+    /// lists bake at their current position. The state, scene, viewport and
+    /// layout stack of `self` are restored afterwards.
+    fn bake_surface_pm(&mut self, w: u32, h: u32, draw_fn: impl FnOnce(&mut Ui<'a>)) -> Vec<u8> {
+        assert!(
+            w > 0 && h > 0,
+            "capture_surface: surface must be at least 1x1, got {w}x{h}"
+        );
+        let mut scratch_state = UiState::new();
+        scratch_state.scroll_offsets = self.state.scroll_offsets.clone();
+        let real_state = std::mem::replace(&mut *self.state, scratch_state);
+        let real_scene = std::mem::replace(&mut *self.scene, Scene::new());
+        let real_viewport = std::mem::replace(&mut self.viewport, (w as f32, h as f32));
+        let real_layout = std::mem::take(&mut self.layout_stack);
+        draw_fn(self);
+        self.layout_stack = real_layout;
+        let mut scratch_scene = std::mem::replace(&mut *self.scene, real_scene);
+        *self.state = real_state;
+        self.viewport = real_viewport;
+        scratch_scene.finish_frame();
+        crate::render::rasterize_surface_pm(w, h, &scratch_scene, self.text_sys)
+    }
+
+    /// Rasterize `draw_fn` into a fresh cached surface and return its handle.
+    pub fn capture_surface(
+        &mut self,
+        w: u32,
+        h: u32,
+        draw_fn: impl FnOnce(&mut Ui<'a>),
+    ) -> crate::render::SurfaceId {
+        let rgba_pm = self.bake_surface_pm(w, h, draw_fn);
+        self.scene.create_surface(w, h, rgba_pm)
+    }
+
+    /// `cacheAsBitmap`: return a surface holding `draw_fn`'s pixels, re-using the
+    /// previous bake while `(w, h, theme)` are unchanged. `draw_fn` is NOT invoked
+    /// on a cache hit; a parameter change re-bakes into the same `SurfaceId`.
+    pub fn freeze_surface(
+        &mut self,
+        key: u32,
+        w: u32,
+        h: u32,
+        draw_fn: impl FnOnce(&mut Ui<'a>),
+    ) -> crate::render::SurfaceId {
+        assert!(
+            w > 0 && h > 0,
+            "freeze_surface: surface must be at least 1x1, got {w}x{h}"
+        );
+        let dark = self.theme.dark;
+        let rem_bits = self.theme.rem.to_bits();
+        let existing = self
+            .state
+            .frozen_surfaces
+            .iter()
+            .find(|e| e.key == key)
+            .map(|e| (e.id, e.w, e.h, e.dark, e.rem_bits));
+        if let Some((id, ew, eh, edark, erem)) = existing {
+            if ew == w
+                && eh == h
+                && edark == dark
+                && erem == rem_bits
+                && self.scene.is_surface_live(id)
+            {
+                return id;
+            }
+        }
+        let rgba_pm = self.bake_surface_pm(w, h, draw_fn);
+        if let Some((id, ..)) = existing {
+            if self.scene.is_surface_live(id) {
+                self.scene.update_surface(id, w, h, rgba_pm);
+                let entry = self
+                    .state
+                    .frozen_surfaces
+                    .iter_mut()
+                    .find(|e| e.key == key)
+                    .expect("freeze_surface: entry vanished");
+                entry.w = w;
+                entry.h = h;
+                entry.dark = dark;
+                entry.rem_bits = rem_bits;
+                return id;
+            }
+        }
+        let id = self.scene.create_surface(w, h, rgba_pm);
+        if let Some(entry) = self.state.frozen_surfaces.iter_mut().find(|e| e.key == key) {
+            *entry = FrozenSurface {
+                key,
+                id,
+                w,
+                h,
+                dark,
+                rem_bits,
+            };
+        } else {
+            self.state.frozen_surfaces.push(FrozenSurface {
+                key,
+                id,
+                w,
+                h,
+                dark,
+                rem_bits,
+            });
+        }
+        id
+    }
+
+    /// Draw a frozen surface (`kind = 6`) at `(x, y, w, h)` with `opacity`.
+    /// Returns `false` when `key` has no live bake.
+    pub fn draw_frozen_surface(
+        &mut self,
+        key: u32,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        opacity: f32,
+    ) -> bool {
+        let Some(id) = self
+            .state
+            .frozen_surfaces
+            .iter()
+            .find(|e| e.key == key)
+            .map(|e| e.id)
+        else {
+            return false;
+        };
+        if !self.scene.is_surface_live(id) {
+            return false;
+        }
+        self.scene.surface_quad(id, x, y, w, h, opacity);
+        true
+    }
+
+    /// Drop a frozen surface and release its bitmap + texture immediately.
+    pub fn thaw_surface(&mut self, key: u32) {
+        if let Some(pos) = self.state.frozen_surfaces.iter().position(|e| e.key == key) {
+            let entry = self.state.frozen_surfaces.remove(pos);
+            self.scene.release_surface(entry.id);
+        }
     }
 
     /// Declarative `f32` transition for a widget property: intern, retarget, read.
@@ -4183,10 +4345,105 @@ impl<'a> Ui<'a> {
     // nui-dialog — modal with backdrop, header bar and an arbitrary body
     // ==================================================================
 
+    /// Shared dialog chrome: drop shadow, rounded panel, header bar, title,
+    /// close button and the body separator. Returns the body rect and whether
+    /// the close button was clicked. The live path and the `cacheAsBitmap`
+    /// capture both draw through this, so the settled frame and the baked
+    /// bitmap share one layout definition.
+    fn dialog_chrome(
+        &mut self,
+        id: u32,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        title: &str,
+        icon: &str,
+        opacity: f32,
+    ) -> (Rect, bool) {
+        let t = self.theme;
+        self.scene.shadow(
+            x,
+            y + 3.0,
+            w,
+            h,
+            t.radius2(),
+            t.rem * 1.1,
+            rgba(
+                0,
+                0,
+                0,
+                ((if t.dark { 105.0 } else { 32.0 }) * opacity).round() as u8,
+            ),
+        );
+        self.scene.rounded_rect(
+            x,
+            y,
+            w,
+            h,
+            t.radius2(),
+            scale_alpha(if t.dark { t.shade1 } else { t.base }, opacity),
+            scale_alpha(t.border2, opacity),
+            1.0,
+        );
+
+        let hdr_h = (t.rem * 3.0).round();
+        self.scene.rect(
+            x + 1.0,
+            y + 1.0,
+            (w - 2.0).max(0.0),
+            hdr_h - 1.0,
+            scale_alpha(t.shade2, opacity),
+        );
+        self.scene.rect(x, y + hdr_h, w, 1.0, scale_alpha(t.border2, opacity));
+
+        let fs = t.font_small();
+        let icon_sz = (t.rem * 1.15).round();
+        let mut tx = x + t.space();
+        if !icon.is_empty() {
+            self.scene.icon_centered(
+                self.text_sys,
+                icon,
+                tx + icon_sz * 0.5,
+                y + hdr_h * 0.5,
+                icon_sz,
+                scale_alpha(t.highlight, opacity),
+            );
+            tx += icon_sz + t.space_half();
+        }
+        self.text_clipped(
+            FontFace::SemiBold,
+            self.font_engine,
+            title,
+            tx.round(),
+            (y + hdr_h * 0.5 + fs * 0.33).round(),
+            fs,
+            (x + w - t.rem * 3.0 - tx).max(0.0),
+            scale_alpha(t.text, opacity),
+        );
+
+        let cb = (t.rem * 1.75).round();
+        let cb_r = Rect::new(x + w - t.rem * 0.6 - cb, y + (hdr_h - cb) * 0.5, cb, cb);
+        let clicked = self.button(id + 1, cb_r, "", ICON_CLOSE, ButtonVariant::Ghost);
+
+        let body_r = Rect::new(
+            x + 1.0,
+            y + hdr_h + 1.0,
+            (w - 2.0).max(0.0),
+            (h - hdr_h - 2.0).max(0.0),
+        );
+        (body_r, clicked)
+    }
+
     /// Modal dialog centred in `win_r`. While `*open` it claims the popup slot, so
     /// widgets behind the backdrop cannot be hovered or clicked and a click on the
     /// backdrop (or `Escape`) clears the slot, which syncs `*open` back to `false`
     /// on the next frame. Closing plays the same scale/slide out as the open.
+    ///
+    /// While the open/close transition runs, the whole dialog is baked into a
+    /// `cacheAsBitmap` surface once and drawn as a single fading/scaling quad —
+    /// per-primitive opacity fades would let overlapping widgets bleed through
+    /// each other. The bitmap is freed again as soon as the dialog settles.
     pub fn dialog(
         &mut self,
         id: u32,
@@ -4198,22 +4455,76 @@ impl<'a> Ui<'a> {
         dialog_h: f32,
         body_fn: impl FnOnce(&mut Self, Rect),
     ) {
-        let t = self.theme;
         let open_t = self.props_fade(id, anim_props::OPEN, *open, 0.30);
+
+        // Fully closed: free the cached bitmap and hand the modal slot back.
         if !*open && open_t <= 0.01 {
+            self.thaw_surface(id);
             if self.state.modal_id == Some(id) {
                 self.state.modal_id = None;
             }
             return;
         }
 
-        let sc = 0.95 + 0.05 * open_t;
-        let dw = (dialog_w * sc).round();
-        let dh = (dialog_h * sc).round();
-        let dx = (win_r.x + (win_r.w - dw) * 0.5).round();
-        let dy = (win_r.y + (win_r.h - dh) * 0.5 + (1.0 - open_t) * 8.0).round();
-        let dialog_r = Rect::new(dx, dy, dw, dh);
+        // Settled open: draw live and interactive. The cached bitmap is dead
+        // weight here, so free it while the dialog is fully visible.
+        if *open && open_t >= 0.999 {
+            self.thaw_surface(id);
+            self.state.modal_id = Some(id);
+            if self.state.key_cmds.contains(&KeyCmd::Escape) && self.state.open_popup_id.is_none() {
+                *open = false;
+                self.state.modal_id = None;
+                self.state.animating = true;
+            }
+            self.state.inside_popup = true;
 
+            let dw = dialog_w.round();
+            let dh = dialog_h.round();
+            let dx = (win_r.x + (win_r.w - dw) * 0.5).round();
+            let dy = (win_r.y + (win_r.h - dh) * 0.5).round();
+            let dialog_r = Rect::new(dx, dy, dw, dh);
+
+            self.scene.begin_overlay();
+            self.scene.rect(win_r.x, win_r.y, win_r.w, win_r.h, rgba(15, 15, 15, 195));
+            let (body_r, close_clicked) =
+                self.dialog_chrome(id, dx, dy, dw, dh, title, icon, 1.0);
+            if close_clicked {
+                *open = false;
+                self.state.modal_id = None;
+                self.state.animating = true;
+            }
+            let was_open = *open;
+            self.scene.push_clip(body_r.x, body_r.y, body_r.w, body_r.h);
+            body_fn(self, body_r);
+            self.scene.pop_clip();
+            self.scene.end_overlay();
+            self.state.inside_popup = false;
+            // A body button (Close/OK) flipped `*open` this frame — request the
+            // next frame right away so the bitmap close transition starts immediately.
+            if was_open && !*open {
+                self.state.animating = true;
+            }
+
+            if *open
+                && self.state.mouse_pressed
+                && !dialog_r.contains(self.state.cursor.0, self.state.cursor.1)
+            {
+                let in_dropdown = self
+                    .state
+                    .popup_rect
+                    .map(|pr| pr.contains(self.state.cursor.0, self.state.cursor.1))
+                    .unwrap_or(false);
+                if !in_dropdown {
+                    *open = false;
+                    self.state.modal_id = None;
+                    self.state.mouse_pressed = false;
+                }
+            }
+            return;
+        }
+
+        // Transitioning: bake the dialog + chrome + body once, then fade and
+        // scale the single bitmap.
         if *open {
             self.state.modal_id = Some(id);
             if self.state.key_cmds.contains(&KeyCmd::Escape) && self.state.open_popup_id.is_none() {
@@ -4222,9 +4533,23 @@ impl<'a> Ui<'a> {
                 self.state.animating = true;
             }
         }
-        // Everything from here on is drawn inside the modal, so its controls stay
-        // hoverable while the widgets behind the backdrop do not.
         self.state.inside_popup = true;
+
+        let t = self.theme;
+        let shadow_blur = t.rem * 1.1;
+        let pad = shadow_blur.ceil() + 6.0;
+        let cap_w = (dialog_w + pad * 2.0).ceil().max(1.0) as u32;
+        let cap_h = (dialog_h + pad * 2.0).ceil().max(1.0) as u32;
+
+        let sid = self.freeze_surface(id, cap_w, cap_h, |ui| {
+            ui.state.inside_popup = true;
+            let (body_r, _) =
+                ui.dialog_chrome(id, pad, pad, dialog_w, dialog_h, title, icon, 1.0);
+            ui.scene.push_clip(body_r.x, body_r.y, body_r.w, body_r.h);
+            body_fn(ui, body_r);
+            ui.scene.pop_clip();
+        });
+        self.state.inside_popup = false;
 
         self.scene.begin_overlay();
         self.scene.rect(
@@ -4234,97 +4559,30 @@ impl<'a> Ui<'a> {
             win_r.h,
             rgba(15, 15, 15, (195.0 * open_t).round() as u8),
         );
-        self.scene.shadow(
-            dx,
-            dy + 3.0,
-            dw,
-            dh,
-            t.radius2(),
-            t.rem * 1.1,
-            rgba(0, 0, 0, ((if t.dark { 105.0 } else { 32.0 }) * open_t).round() as u8),
-        );
-        self.scene.rounded_rect(
-            dx,
-            dy,
-            dw,
-            dh,
-            t.radius2(),
-            scale_alpha(if t.dark { t.shade1 } else { t.base }, open_t),
-            scale_alpha(t.border2, open_t),
-            1.0,
-        );
-
-        let hdr_h = (t.rem * 3.0).round();
-        self.scene.rect(
-            dx + 1.0,
-            dy + 1.0,
-            (dw - 2.0).max(0.0),
-            hdr_h - 1.0,
-            scale_alpha(t.shade2, open_t),
-        );
-        self.scene.rect(dx, dy + hdr_h, dw, 1.0, scale_alpha(t.border2, open_t));
-
-        let fs = t.font_small();
-        let icon_sz = (t.rem * 1.15).round();
-        let mut tx = dx + t.space();
-        if !icon.is_empty() {
-            self.scene.icon_centered(
-                self.text_sys,
-                icon,
-                tx + icon_sz * 0.5,
-                dy + hdr_h * 0.5,
-                icon_sz,
-                scale_alpha(t.highlight, open_t),
-            );
-            tx += icon_sz + t.space_half();
-        }
-        self.text_clipped(
-            FontFace::SemiBold,
-            self.font_engine,
-            title,
-            tx.round(),
-            (dy + hdr_h * 0.5 + fs * 0.33).round(),
-            fs,
-            (dx + dw - t.rem * 3.0 - tx).max(0.0),
-            scale_alpha(t.text, open_t),
-        );
-
-        let cb = (t.rem * 1.75).round();
-        let cb_r = Rect::new(
-            dx + dw - t.rem * 0.6 - cb,
-            dy + (hdr_h - cb) * 0.5,
-            cb,
-            cb,
-        );
-        if self.button(id + 1, cb_r, "", ICON_CLOSE, ButtonVariant::Ghost) {
-            *open = false;
-            self.state.modal_id = None;
-        }
-
-        let body_r = Rect::new(
-            dx + 1.0,
-            dy + hdr_h + 1.0,
-            (dw - 2.0).max(0.0),
-            (dh - hdr_h - 2.0).max(0.0),
-        );
-        self.scene
-            .push_clip(body_r.x, body_r.y, body_r.w, body_r.h);
-        body_fn(self, body_r);
-        self.state.inside_popup = false;
-        self.scene.pop_clip();
+        let sc = 0.94 + 0.06 * open_t;
+        let draw_w = cap_w as f32 * sc;
+        let draw_h = cap_h as f32 * sc;
+        let cx = win_r.x + win_r.w * 0.5;
+        let cy = win_r.y + win_r.h * 0.5 + (1.0 - open_t) * 10.0;
+        let draw_x = (cx - draw_w * 0.5).round();
+        let draw_y = (cy - draw_h * 0.5).round();
+        self.scene.surface_quad(sid, draw_x, draw_y, draw_w, draw_h, open_t);
         self.scene.end_overlay();
 
-        // Clicking the dim backdrop outside the dialog (and outside any open dropdown) closes it.
-        if *open && self.state.mouse_pressed && !dialog_r.contains(self.state.cursor.0, self.state.cursor.1) {
-            let in_dropdown = self
-                .state
-                .popup_rect
-                .map(|pr| pr.contains(self.state.cursor.0, self.state.cursor.1))
-                .unwrap_or(false);
-            if !in_dropdown {
-                *open = false;
-                self.state.modal_id = None;
-                self.state.mouse_pressed = false;
+        // Backdrop clicks only matter while opening (a closing dialog is inert).
+        if *open && self.state.mouse_pressed {
+            let dialog_r = Rect::new(draw_x, draw_y, draw_w, draw_h);
+            if !dialog_r.contains(self.state.cursor.0, self.state.cursor.1) {
+                let in_dropdown = self
+                    .state
+                    .popup_rect
+                    .map(|pr| pr.contains(self.state.cursor.0, self.state.cursor.1))
+                    .unwrap_or(false);
+                if !in_dropdown {
+                    *open = false;
+                    self.state.modal_id = None;
+                    self.state.mouse_pressed = false;
+                }
             }
         }
     }
@@ -4588,5 +4846,87 @@ mod tests {
         ui.state.anim.tick(0.05);
         assert_eq!(ui.props_flash(id, false, false), 0.0);
         assert!(!ui.state.is_animating());
+    }
+
+    #[test]
+    fn freeze_surface_caches_rebuilds_on_change_and_thaws() {
+        let mut ui = test_ui();
+        let mut runs = 0;
+
+        let id = ui.freeze_surface(7, 40, 30, |ui| {
+            runs += 1;
+            ui.scene.rect(0.0, 0.0, 40.0, 30.0, rgba(200, 40, 40, 255));
+        });
+        assert_eq!(runs, 1);
+        assert!(ui.scene.is_surface_live(id));
+
+        // Same key, size and theme: served from the cache, closure not invoked.
+        let again = ui.freeze_surface(7, 40, 30, |_ui| runs += 1);
+        assert_eq!(runs, 1, "cache hit must not re-run the draw closure");
+        assert_eq!(again, id);
+
+        // A size change re-bakes into the same handle.
+        let resized = ui.freeze_surface(7, 50, 30, |_ui| runs += 1);
+        assert_eq!(runs, 2);
+        assert_eq!(resized, id, "re-bake reuses the SurfaceId");
+        assert_eq!(ui.scene.surface_size(id), Some((50, 30)));
+
+        // A theme change also invalidates the bake.
+        ui.theme = Theme::light(14.0);
+        let retitled = ui.freeze_surface(7, 50, 30, |_ui| runs += 1);
+        assert_eq!(runs, 3);
+        assert_eq!(retitled, id);
+
+        ui.scene.instances.clear();
+        assert!(ui.draw_frozen_surface(7, 0.0, 0.0, 50.0, 30.0, 1.0));
+        let inst = *ui.scene.instances.last().expect("surface quad emitted");
+        assert_eq!((inst.params[2] + 0.5) as i32, 6, "kind = 6 surface quad");
+
+        ui.thaw_surface(7);
+        assert!(!ui.scene.is_surface_live(id));
+        assert!(!ui.draw_frozen_surface(7, 0.0, 0.0, 50.0, 30.0, 1.0));
+    }
+
+    #[test]
+    fn dialog_transition_draws_cached_bitmap_and_thaws_when_settled() {
+        let mut ui = test_ui();
+        let win = Rect::new(0.0, 0.0, 800.0, 600.0);
+        let mut open = false;
+
+        // Prime closed: no bake exists.
+        ui.state.begin_frame();
+        ui.dialog(950, win, &mut open, "T", "", 400.0, 260.0, |_ui, _r| {});
+        ui.state.end_frame();
+        assert!(ui.state.frozen_surfaces.is_empty());
+
+        // Open: the tween starts on the next frame and the transition bakes.
+        open = true;
+        ui.state.begin_frame();
+        ui.dialog(950, win, &mut open, "T", "", 400.0, 260.0, |_ui, _r| {});
+        ui.state.end_frame();
+        ui.state.anim.tick(0.10);
+        ui.state.begin_frame();
+        ui.scene.instances.clear();
+        ui.scene.overlay_instances.clear();
+        ui.dialog(950, win, &mut open, "T", "", 400.0, 260.0, |_ui, _r| {});
+        ui.state.end_frame();
+        ui.scene.finish_frame();
+        assert_eq!(ui.state.frozen_surfaces.len(), 1);
+        assert!(
+            ui.scene
+                .instances
+                .iter()
+                .any(|i| (i.params[2] + 0.5) as i32 == 6),
+            "mid-transition must draw the cached surface"
+        );
+
+        // Settled: the bitmap is freed and the live dialog draws again.
+        for _ in 0..20 {
+            ui.state.anim.tick(0.05);
+        }
+        ui.state.begin_frame();
+        ui.dialog(950, win, &mut open, "T", "", 400.0, 260.0, |_ui, _r| {});
+        ui.state.end_frame();
+        assert!(ui.state.frozen_surfaces.is_empty(), "settled dialog thaws");
     }
 }

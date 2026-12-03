@@ -24,9 +24,9 @@ Native Rust UI toolkit. Four crates:
 
 | File | Contents |
 |---|---|
-| `render.rs` | Dual backend — GPU instanced OpenGL 3.3 SDF and CPU `softbuffer` blitter with a static-layer cache. Primitive `kind = 0..5`: 0 sharp rect, 1 Swash glyph, 2 Fontdue glyph, 3 SDF shadow, 4 AA capsule line, 5 RGBA image quad. Everything carries a per-instance `clip_rect`. Composable `GroupState` stack (`push_group`/`pop_group`: opacity + offset, suspended during overlays, clips inside groups translate). Zero-flash window reveal via `DWMWA_CLOAK` + first-fill brush; windows are created hidden and uncloaked after the first presented frame. |
+| `render.rs` | Dual backend — GPU instanced OpenGL 3.3 SDF and CPU `softbuffer` blitter with a static-layer cache. Primitive `kind = 0..6`: 0 sharp rect, 1 Swash glyph, 2 Fontdue glyph, 3 SDF shadow, 4 AA capsule line, 5 RGBA image quad, 6 premultiplied cached surface (`cacheAsBitmap`). Everything carries a per-instance `clip_rect`. Composable `GroupState` stack (`push_group`/`pop_group`: opacity + offset, suspended during overlays, clips inside groups translate). Cached surfaces: `Scene::create_surface`/`update_surface`/`release_surface`/`surface_quad` with `SurfaceId` handles, baked by `rasterize_surface_pm` (exact Porter-Duff source-over into premultiplied RGBA8); they persist across `clear_all`/`clear_dynamic` and the GPU backend batches texture runs so the no-surface path stays a single draw call. Zero-flash window reveal via `DWMWA_CLOAK` + first-fill brush; windows are created hidden and uncloaked after the first presented frame. |
 | `text.rs` | Swash OpenType shaping (`kern`/`liga`), Skrifa hinting, 4-bin horizontal subpixel positioning, linear-light gamma LUT, `2048x2048` glyph atlas, shaped-run caching, `layout_rotated_ccw45`. Never clear the atlas mid-frame — `prepare_frame()` flushes at frame start. |
-| `widgets.rs` | `nui_wc2` v3.0.0 "slate" theme tokens, `UiState` (owns `nui_anim::AnimEngine`, lag-smoothed `dt`, frame-boundary `anim_events`), interactive widgets (`Ui::anim_toward`/`anim_set`/`anim_value`/`push_group`/`pop_group`), `virtual_list`, waveform, polyline, Win32 clipboard, dropzone. |
+| `widgets.rs` | `nui_wc2` v3.0.0 "slate" theme tokens, `UiState` (owns `nui_anim::AnimEngine`, lag-smoothed `dt`, frame-boundary `anim_events`, `frozen_surfaces` cache), interactive widgets (`Ui::anim_toward`/`anim_set`/`anim_value`/`push_group`/`pop_group`), explicit `cacheAsBitmap` (`Ui::capture_surface`/`freeze_surface`/`draw_frozen_surface`/`thaw_surface` — bake once into a `SurfaceId`, re-bake only on size/theme change, free the bitmap when settled), `Ui::dialog` (bitmap-cached open/close transition: one fading/scaling surface instead of per-primitive fades; live interactive at rest), `virtual_list`, waveform, polyline, Win32 clipboard, dropzone. |
 | `layout.rs` | Declarative layout engine — `Length`, `cols`/`rows`, `layout_grid`, cards, input groups, form fields. |
 | `window.rs` | **Moved to `crates/nui-shell/src/window.rs` (2026-11-29).** Multi-window manager (`WindowManager`, `ManagedWindow`, shared text-atlas sync, tray icon, taskbar grouping, fast OS focus). |
 | `diag.rs` | Diagnostics scaffolding. |
@@ -74,15 +74,17 @@ Native Rust UI toolkit. Four crates:
 
 ## Component detail
 
-- **`nui`** — `render.rs` with `kind = 0..5` (0 sharp rect, 1 Swash glyph, 2 Fontdue glyph,
-  3 SDF shadow, 4 AA capsule line, **5 RGBA image quad**), zero-flash reveal (`DWMWA_CLOAK (13)` +
+- **`nui`** — `render.rs` with `kind = 0..6` (0 sharp rect, 1 Swash glyph, 2 Fontdue glyph,
+  3 SDF shadow, 4 AA capsule line, 5 RGBA image quad, **6 cached surface**), zero-flash reveal (`DWMWA_CLOAK (13)` +
   theme-colored `GCLP_HBRBACKGROUND` brush and first fill; windows are created **hidden** and only
   uncloaked after the first presented frame), Swash subpixel shaping, `layout_rotated_ccw45` for
-  atlas-cached `-45°` text, widgets, layout, window manager.
+  atlas-cached `-45°` text, `cacheAsBitmap` surfaces (`rasterize_surface_pm` bake → `SurfaceId`
+  quad at any scale/opacity), widgets, layout, window manager.
 - **`nui-demo`** → **`nui_demo.exe`** — 6-tab NUI Component Playground (*Controls & Inputs*,
   *Layout & Cards*, *Vectors & Canvas*, *Typography & Icons*, *Virtual List 10k*, *Menus & Overlays*)
   in a real app shell: undecorated header (empty middle = live drag zone), menu bar, animated
-  collapsible sidebar, right-click context menu, modal dialog. Plus a secondary `UiState` Inspector
+  collapsible sidebar, right-click context menu, modal dialog, and a tab-switch entrance
+  (opacity + upward slide via one `push_group`, skipped on the first frame/`--screenshot`). Plus a secondary `UiState` Inspector
   window (`W`) and dropzone preview (`D`); resizable via edge/corner hit-testing. Primary window
   comes from `nui_shell::create_primary` (noop `ChromeSpec` — the demo's custom header carries
   focus shades via `Chrome::surface_colors`/`ghost_icon` until it migrates into real chrome).
@@ -91,6 +93,12 @@ Native Rust UI toolkit. Four crates:
   A `--screenshot` run is fully cloaked: every window stays hidden and `DWMWA_CLOAK`ed, no
   reveal/focus call is made, and the capture frames come from the loop tick (a hidden window is
   never sent `WM_PAINT`), so captures are safe while the machine is in use.
+
+## Docs
+
+- `docs/spec-animation-engine.md` — `nui-anim` specification (implemented 2026-12-02).
+- `docs/handover-animation-engine.md` — architecture, load-bearing gotchas, and next-session candidates for `nui-anim`, `FrameTicker`, and `cacheAsBitmap` (`kind = 6`).
+- `docs/handover-nui-demo-migration.md` — `nui-demo` chrome migration notes.
 
 ## Origin
 

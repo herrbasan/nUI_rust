@@ -33,6 +33,11 @@ enum DemoEvent {
     VsyncTick,
 }
 
+/// Tab-switch entrance (Step 4): opacity + upward slide, applied as one scene
+/// group around the whole tab body. Object id 9000 is reserved for it.
+const PROP_TAB_OPACITY: nui::anim::Prop<f32> = nui::anim::Prop::new(2);
+const PROP_TAB_SLIDE_Y: nui::anim::Prop<f32> = nui::anim::Prop::new(3);
+
 /// Secondary window spec — the live `UiState` inspector.
 static INSPECTOR_SPEC: WindowSpec = WindowSpec {
     key: "inspector",
@@ -336,6 +341,10 @@ struct App {
 
     // Tab + component state
     active_tab: usize,
+    // Tab the last rendered frame drew — the entrance animation only fires when
+    // this and `active_tab` diverge, so the first frame (and `--screenshot`)
+    // renders settled instead of fading in.
+    last_rendered_tab: usize,
     // Tab 5 owns its controls: sharing tab 0's would couple the two playgrounds.
     anim_thumb: bool,
     anim_flash: bool,
@@ -418,6 +427,7 @@ impl App {
             last_menu_action: "None (use menu bar or right-click)".to_string(),
 
             active_tab: 0,
+            last_rendered_tab: 0,
             anim_thumb: true,
             anim_flash: false,
             anim_check: true,
@@ -907,6 +917,23 @@ impl App {
 
             let body_y = tabs_r.y + tabs_r.h + (rem * 0.6).round();
             let body = Rect::new(main_x, body_y, main_w, (ph - body_y - m).max(80.0));
+
+            // Step 4 — tab panel entrance: fade + slide the whole body in.
+            let ch_tab_a = ui.anim_channel(9000, PROP_TAB_OPACITY);
+            let ch_tab_y = ui.anim_channel(9000, PROP_TAB_SLIDE_Y);
+            if self.active_tab != self.last_rendered_tab {
+                self.last_rendered_tab = self.active_tab;
+                ui.anim_set(ch_tab_a, 0.0);
+                ui.anim_toward(ch_tab_a, 1.0, 0.22, nui::anim::Ease::power4().out());
+                ui.anim_set(ch_tab_y, 10.0);
+                ui.anim_toward(ch_tab_y, 0.0, 0.22, nui::anim::Ease::power4().out());
+            }
+            let tab_a = ui.anim_value(ch_tab_a).unwrap_or(1.0);
+            let tab_y = ui.anim_value(ch_tab_y).unwrap_or(0.0);
+            let in_tab_group = tab_a < 0.999 || tab_y.abs() > 0.05;
+            if in_tab_group {
+                ui.push_group(nui::GroupState::new(tab_a, 0.0, tab_y));
+            }
 
             match self.active_tab {
                 // ============================================================
@@ -1697,6 +1724,9 @@ impl App {
                 // sidebar, `nui-tabs`); this arm exists only to satisfy usize
                 // exhaustiveness.
                 _ => {}
+            }
+            if in_tab_group {
+                ui.pop_group();
             }
 
             // ================================================================
@@ -2860,6 +2890,9 @@ fn main() {
         app.active_nav_key = "tab:0".to_string();
         app.ui_state.open_popup_id = Some(360);
     }
+    // Whatever tab the CLI settled on is already drawn settled: no entrance
+    // animation on the first frame (and therefore none in `--screenshot`).
+    app.last_rendered_tab = app.active_tab;
     if open_dialog {
         app.show_status_dialog = true;
     }

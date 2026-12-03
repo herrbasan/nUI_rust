@@ -1,6 +1,6 @@
 # Spec — `nui-anim`: a general-purpose animation engine
 
-Status: **revised draft** (2026-12-02, after the Gemini review pass).
+Status: **implemented** (2026-12-02 — Steps 1–3 + `FrameTicker` landed in `ee4a809`; Step 4 + `cacheAsBitmap` `kind = 6` cached surfaces implemented on top, see `docs/handover-animation-engine.md`).
 Target repo: `herrbasan/nUI_rust`. Reviewer: Gemini 5 (`gemini-neon-chat`).
 
 > **Revision log.** v1 of this spec was reviewed and came back "not ready to

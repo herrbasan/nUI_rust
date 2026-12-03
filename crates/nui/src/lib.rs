@@ -8,7 +8,8 @@ pub use diag::{diag_enabled, set_diag_sink};
 pub use nui_anim as anim;
 pub use layout::*;
 pub use render::{
-    rasterize_cpu, win32_client_size, BackendKind, GroupState, QuadInstance, Renderer, Scene,
+    rasterize_cpu, rasterize_surface_pm, win32_client_size, BackendKind, GroupState,
+    QuadInstance, Renderer, Scene, SurfaceId,
 };
 pub use text::{FontEngine, FontFace, TextSystem};
 pub use widgets::*;
