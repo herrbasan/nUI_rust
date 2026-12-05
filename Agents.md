@@ -61,9 +61,13 @@ Native Rust UI toolkit. Four crates:
   layer of an app framework. **`nui-shell`** (landed 2026-11-29, also public and optional) owns:
   multi-window registry, hidden-create/uncloak reveal, native drag/resize + DWM frame-offset
   correction, tray, taskbar grouping, single instance (generic keyed hand-off, app interprets
-  messages). The winit event loop still lives in each app binary for now. Still pending:
-  file-association/registration helpers and installer templates (app-owned config, not a runtime
-  dependency of the shell).
+  messages). The winit event loop still lives in each app binary for now.
+  **Installer, updater, uninstaller** (agreed 2026-12-05, not implemented): also `nui-shell`
+  territory — `setup` (wizard with nui chrome, install, update apply, uninstall), `update`
+  (app-side check/download/dialogs), `registration` (registry, shortcuts, Apps entry) and the
+  `nui-pack` build command. An app declares itself with one compiled-in `SetupSpec`; app code
+  never writes the registry. Spec: `docs/spec-setup.md`. `soundApp_R` is the first consumer and
+  drops Inno Setup with it.
 - **Consumers:** `soundApp_R` (first; path dep `../../../nUI_rust/crates/nui`, CI pins via the
   `NUI_RUST_REF` repo variable), then **nDeck** (microservice runner — the forcing second consumer)
   and later a Rust nPM port. Generalize only what two consumers actually require.
@@ -98,9 +102,24 @@ Native Rust UI toolkit. Four crates:
   reveal/focus call is made, and the capture frames come from the loop tick (a hidden window is
   never sent `WM_PAINT`), so captures are safe while the machine is in use.
 
+## Artifacts you can look at
+
+Build output that is meant to be *seen* goes to `dist\` at the repo root - never
+`target\`, which `cargo clean` wipes and which nobody finds by hand.
+`scripts\preview.ps1` regenerates all of it in one run: `dist\preview\*.png` for
+each setup page and `dist\setup-demo.exe`, a runnable installer window (its payload
+is a stub - look at it, do not press INSTALL). `/dist` is gitignored.
+
 ## Docs
 
 - `docs/spec-animation-engine.md` — `nui-anim` specification (implemented 2026-12-02).
+- `docs/spec-setup.md` — installer / updater / uninstaller specification (`nui_shell::setup`).
+  **Milestones 1 and 2 implemented 2026-12-05**: install and uninstall (§7.4, §7.6)
+  and the update flow (§7.5, §9) live in `nui-shell` (`hash`, `json`, `registration`,
+  `setup::{spec,payload,install,ui}`, `update::{http,mod}`, `bin/nui-pack`) and are
+  consumed by `soundApp_R`'s `crates/soundapp-setup` (spec + setup binary) and
+  `soundapp` (the updater). Still specification only: the Inno predecessor removal
+  (§12.2) and M3's cleanup.
 - `docs/handover-animation-engine.md` — architecture, load-bearing gotchas, and next-session candidates for `nui-anim`, `FrameTicker`, and `cacheAsBitmap` (`kind = 6`).
 - `docs/handover-nui-demo-migration.md` — `nui-demo` chrome migration notes.
 
